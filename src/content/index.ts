@@ -16,6 +16,7 @@ import { COLLECT_QUESTIONS, OPEN_PANEL, type ExtractionResponse, type PageStatus
 import { defaultSettings, isFeatureEnabled, type Settings } from '../shared/settings';
 import { createStudyFrameClient } from '../features/chapter-study/client';
 import { createStudyController } from '../features/chapter-study/controller';
+import { createVideoQuizResolver } from '../features/chapter-study/video-quiz-answer';
 import type { StudyController } from '../features/chapter-study/types';
 import { getDocumentPlatform } from '../shared/sites';
 import { isFeatureSupported } from '../features/catalog';
@@ -59,7 +60,7 @@ function install(): void {
       activeFeatures: platform.id === 'zjooc' ? (['zjooc-study', 'question-answer'] as const).filter(id => isFeatureEnabled(settings, id)) : [], errors: [] };
     bridge?.send(bridgeMessage({ kind: 'apply', revision, settings }));
     if (aiChanged) ai?.settingsChanged();
-    if (answerChanged) questionAnswer?.settingsChanged();
+    if (answerChanged) { questionAnswer?.settingsChanged(); study?.answerSettingsChanged(); }
     answerClient?.settingsChanged();
     studyClient?.settingsChanged();
     study?.settingsChanged();
@@ -108,6 +109,7 @@ function install(): void {
     if (platform.id === 'chaoxing' && studyClient && editorClient && questionAnswer) {
       const answer = questionAnswer;
       study = createStudyController({ document, isEnabled: () => loaded && isFeatureEnabled(settings, 'chapter-study'), runtime: studyClient.runtime,
+        resolveVideoQuiz: createVideoQuizResolver(answerEnabled, waitBeforeFill),
         chapterTestHandler: async (target, context) => {
           if (context.preferences.chapterAnswer === false) return { status: 'skipped', message: '章节测验自动答题已关闭，需手动完成。' };
           return answer.runChapter(target, context.signal, context.preferences.chapterAnswerFinish ?? 'save');
@@ -151,10 +153,11 @@ function install(): void {
       version: chrome.runtime.getManifest().version,
     });
     if (questionAnswer) {
-      subscribeApiStatus(() => { ai?.settingsChanged(); questionAnswer?.settingsChanged(); floatingPanel?.update(settings); });
-      subscribeQuestionBankStatus(() => { questionAnswer?.settingsChanged(); floatingPanel?.update(settings); });
-      subscribeAnswerSource(() => { questionAnswer?.settingsChanged(); floatingPanel?.update(settings); });
-      subscribeAnswerPacing(() => { ai?.settingsChanged(); questionAnswer?.settingsChanged(); floatingPanel?.update(settings); });
+      const answerSettingsChanged = () => { questionAnswer?.settingsChanged(); study?.answerSettingsChanged(); floatingPanel?.update(settings); };
+      subscribeApiStatus(() => { ai?.settingsChanged(); answerSettingsChanged(); });
+      subscribeQuestionBankStatus(answerSettingsChanged);
+      subscribeAnswerSource(answerSettingsChanged);
+      subscribeAnswerPacing(() => { ai?.settingsChanged(); answerSettingsChanged(); });
     }
     subscribeUiPreferences((preferences) => floatingPanel?.updatePreferences?.(preferences));
   }

@@ -268,7 +268,7 @@ export async function handleAnswerPageCommand(win: Window, command: AnswerPageCo
       const { entry, inspection } = locate(win, command);
       const before = readQuestionControl(win, entry, inspection.snapshot.complete);
       if (!before.ready) throw new Error(before.error || '当前题目不可处理。');
-      const timeout = win.setTimeout(() => abort.abort(), 15000);
+      const timeout = win.setTimeout(() => abort.abort(new DOMException('图片读取超时。', 'TimeoutError')), 15000);
       try {
         const prepared = await prepareQuestionImages(win, entry.root, entry.snapshot, abort.signal);
         assertActive(abort.signal);

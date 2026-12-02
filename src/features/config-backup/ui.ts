@@ -4,7 +4,7 @@ import { BACKUP_MAX_BYTES, backupOrigins, parseConfigBackup, validateConfigBacku
 /** Files and credentials never leave this trusted options view except for the user's download. */
 export function mountConfigBackup(root: HTMLElement, restored: () => void): () => void {
   root.innerHTML = `<div class="card backup-card">
-    <div class="section-heading"><h2>配置备份</h2><p>导出或恢复已保存的 API 和言溪题库配置。</p></div>
+    <div class="section-heading"><h2 id="config-backup" tabindex="-1">备份与恢复</h2><p>导出或恢复已保存的 API 和言溪题库配置。</p></div>
     <div class="settings-form">
       <p class="inline-note">JSON 文件包含明文 API Key 和题库 Token，请妥善保存。仅导出已保存配置，不包含题目、答案、功能开关或悬浮框偏好。</p>
       <div class="button-row"><button type="button" class="secondary backup-export">导出配置</button><label class="secondary backup-file-label">选择备份文件<input type="file" class="backup-file" accept=".json,application/json" aria-label="选择配置备份 JSON 文件" /></label></div>

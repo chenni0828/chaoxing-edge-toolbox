@@ -2,7 +2,7 @@ import { broadcastPublic, isSupportedContent, privateStorageReady, type Backgrou
 import { readStoredSettings } from '../toolbox-settings/background';
 import { isFeatureEnabled } from '../toolbox-settings/types';
 import { isStudyId, isStudyPageRequest, isStudyPageResult, isStudyPreferences, isStudySession, isStudyProgress, progressMatches, STUDY_CANCEL, STUDY_PORT, STUDY_WAKE } from './protocol';
-import { normalizeStudyPreferences, STUDY_SETTINGS_KEY, type StudyPageRequest, type StudyPageResult, type StudyTarget, type StudyProgressReporter } from './types';
+import { normalizeStudyPreferences, STUDY_SETTINGS_KEY, type StudyPageRequest, type StudyPageResult, type StudyTarget, type StudyProgressReporter, type StudyQuizEvent } from './types';
 
 const sessionPrefix = (tabId: number) => `chapter-study.session.${tabId}`;
 const sessionKey = (tabId: number, courseKey: string) => `${sessionPrefix(tabId)}.${encodeURIComponent(courseKey)}`;
@@ -44,6 +44,8 @@ export const studyRoutes: BackgroundRoutes = {
 interface PagePending {
   command: StudyPageRequest; resolve(result: StudyPageResult): void; reject(error: Error): void;
   progress?: StudyProgressReporter;
+  quiz?: StudyQuizEvent;
+  ownerRequestId?: string;
   timer?: ReturnType<typeof setTimeout>;
 }
 interface HubResult { result?: unknown; error?: string }
@@ -83,9 +85,9 @@ export function installStudyBroker(): void {
     try { peer.port.postMessage({ kind: 'page-request', id, request: pending.command }); }
     catch { clearTimeout(pending.timer); pending.timer = undefined; }
   };
-  const request = (peer: Peer, command: StudyPageRequest, progress?: StudyProgressReporter): Promise<StudyPageResult> => new Promise((resolve, reject) => {
+  const request = (peer: Peer, command: StudyPageRequest, progress?: StudyProgressReporter, ownerRequestId?: string): Promise<StudyPageResult> => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
-    const pending: PagePending = { command, resolve, reject, progress };
+    const pending: PagePending = { command, resolve, reject, progress, ownerRequestId };
     peer.pending.set(id, pending);
     postPending(peer, id, pending);
     refreshHeartbeat();
@@ -164,7 +166,14 @@ export function installStudyBroker(): void {
       if (value.kind === 'pong') return;
       if (value.kind === 'page-progress' && isStudyId(value.id) && isStudyProgress(value.progress)) {
         const pending = peer.pending.get(value.id);
-        if (pending && progressMatches(value.progress, pending.command)) pending.progress?.(value.progress);
+        if (pending && progressMatches(value.progress, pending.command)) {
+          const event = value.progress;
+          if (event.phase === 'quiz-request' || event.phase === 'quiz-cancel') {
+            if ((pending.quiz?.sequence ?? 0) > event.sequence) return;
+            pending.quiz = event;
+          }
+          pending.progress?.(event);
+        }
         return;
       }
       if (value.kind === 'page-response' && isStudyId(value.id) && isStudyPageResult(value.result)) {
@@ -173,6 +182,7 @@ export function installStudyBroker(): void {
         return;
       }
       if (frameId !== 0 || !isStudyId(value.id) || value.kind !== 'request') return;
+      const ownerRequestId = value.id;
       const reply = ({ result, error }: HubResult) => {
         if (!peer.connected) return;
         try { peer.port.postMessage({ kind: 'response', id: value.id, result, error }); } catch { /* Top document left. */ }
@@ -189,6 +199,18 @@ export function installStudyBroker(): void {
         if (peers.get(frameId) !== peer) throw new Error('章节页面已更换。');
         if (value.operation === 'ping') return true;
         if (value.operation === 'scan') return scan(peers, value.chapterId);
+        if (value.operation === 'quiz-reply' && Number.isSafeInteger(value.frameId) && isStudyPageRequest(value.request) && value.request.action === 'quiz-reply') {
+          const command = value.request;
+          const target = peers.get(value.frameId as number);
+          const current = target?.documentId === value.documentId && target && [...target.pending.values()].some(entry => {
+            const event = entry.quiz;
+            return event?.phase === 'quiz-request' && event.quizId === command.quizId && event.documentKey === command.documentKey
+              && event.runId === command.runId && event.taskKey === command.taskKey;
+          });
+          // A restart can deliver this reply before the run has reattached. The reattached quiz request replays its cached answer.
+          if (current && target) await request(target, command);
+          return true;
+        }
         if (value.operation === 'configure' && isStudyPreferences(value.preferences)) {
           const preferences = value.preferences;
           await Promise.allSettled([...peers.values()].filter(target => target.connected).map(target => request(target, { action: 'configure', preferences })));
@@ -209,7 +231,7 @@ export function installStudyBroker(): void {
           if (!target.authorized.has(command.taskKey)) {
             // Completed jobs may disappear from attachments before a worker restart. Querying an exact
             // document/run/task cache can recover their result, but must never initialize a new task.
-            const cached = await request(target, { ...command, resumeOnly: true }, progress);
+            const cached = await request(target, { ...command, resumeOnly: true }, progress, ownerRequestId);
             if (peers.get(frameId) !== peer || peers.get(target.frameId) !== target) throw new Error('任务框架已更换，请重新扫描。');
             if (!cached.cacheMiss) {
               if (!cached.ok || !cached.outcome) throw new Error(cached.error ?? '任务未返回有效结果。');
@@ -220,13 +242,19 @@ export function installStudyBroker(): void {
           if (peers.get(frameId) !== peer || peers.get(target.frameId) !== target) throw new Error('任务框架已更换，请重新扫描。');
           const authorization = target.authorized.get(command.taskKey);
           if (!authorization || authorization.documentKey !== command.documentKey) throw new Error('任务不在当前卡片已验证的任务点中，请重新扫描。');
-          const result = await request(target, { ...command, resumeOnly: false, verifiedJobId: authorization.jobId }, progress);
+          const result = await request(target, { ...command, resumeOnly: false, verifiedJobId: authorization.jobId }, progress, ownerRequestId);
           if (!result.ok || !result.outcome) throw new Error(result.error ?? '任务未返回有效结果。');
           return result.outcome;
         }
         throw new Error('无效的章节学习命令。');
       };
       let operation = peer.requests.get(value.id);
+      if (operation && value.operation === 'run') {
+        const target = peers.get(value.frameId as number);
+        for (const pending of target?.pending.values() ?? []) {
+          if (pending.ownerRequestId === ownerRequestId && pending.quiz) pending.progress?.(pending.quiz);
+        }
+      }
       if (!operation) {
         operation = execute().then(result => ({ result })).catch(error => ({ error: error instanceof Error ? error.message : '章节学习操作失败。' }));
         peer.requests.set(value.id, operation);

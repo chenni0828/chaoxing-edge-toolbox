@@ -29,10 +29,11 @@ export interface AnswerRuntime {
   subscribeInvalidation?(listener: () => void): () => void;
 }
 const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
+export class AnswerConnectionError extends Error {}
 /** A dead extension port throws English Chrome text; never show that to the page. */
 const portGone = (error: unknown): boolean => error instanceof Error
   && /disconnected port|message port closed|extension context invalidated|receiving end does not exist/i.test(error.message);
-const connectionLost = (): Error => new Error('扩展后台连接已断开（常见于扩展更新或后台重启）。请刷新本页后重试。');
+const connectionLost = (): Error => new AnswerConnectionError('扩展后台连接已断开（常见于扩展更新或后台重启）。请刷新本页后重试。');
 
 /** One isolated client per frame; only the top client exposes queue dispatch in its UI. */
 export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () => Settings | undefined, win?: Window) {
@@ -222,19 +223,19 @@ function generationPortRequest(
     };
     const abort = () => finish(undefined, cancelled());
     // Network timeouts belong to providers. A live queue may legitimately wait much longer.
-    let timer = setTimeout(() => finish(undefined, new Error('答案服务连接超时，已暂停。')), 45000);
-    const touch = () => { clearTimeout(timer); timer = setTimeout(() => finish(undefined, new Error('答案服务连接超时，已暂停。')), 45000); };
+    let timer = setTimeout(() => finish(undefined, new AnswerConnectionError('答案服务连接超时，已暂停。')), 45000);
+    const touch = () => { clearTimeout(timer); timer = setTimeout(() => finish(undefined, new AnswerConnectionError('答案服务连接超时，已暂停。')), 45000); };
     const heartbeat = setInterval(() => {
       if (done) return;
       try { port.postMessage({ type: 'heartbeat' }); }
-      catch { finish(undefined, new Error('答案服务连接中断，未填写。')); }
+      catch { finish(undefined, new AnswerConnectionError('答案服务连接中断，未填写。')); }
     }, 15000);
     signal.addEventListener('abort', abort, { once: true });
     port.onMessage.addListener((message: { type?: string; text?: string; result?: unknown; error?: string }) => {
       if (done) return;
       touch();
       if (message.type === 'heartbeat') {
-        try { port.postMessage({ type: 'pong' }); } catch { finish(undefined, new Error('答案服务连接中断，未填写。')); }
+        try { port.postMessage({ type: 'pong' }); } catch { finish(undefined, new AnswerConnectionError('答案服务连接中断，未填写。')); }
         return;
       }
       if (message.type === 'progress' && typeof message.text === 'string') onProgress(message.text);
@@ -242,10 +243,10 @@ function generationPortRequest(
       else if (message.type === (type === 'review' ? 'review-result' : 'result')) finish(message.result);
       else if (message.type === 'error') finish(undefined, new Error(message.error || '答案服务失败。'));
     });
-    port.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (!done) finish(undefined, new Error('答案服务连接中断，未填写。')); });
+    port.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (!done) finish(undefined, new AnswerConnectionError('答案服务连接中断，未填写。')); });
     try {
       port.postMessage({ type, ...payload });
     }
-    catch (error) { finish(undefined, portGone(error) ? connectionLost() : new Error('答案服务无法连接，请重新开始。')); }
+    catch (error) { finish(undefined, portGone(error) ? connectionLost() : new AnswerConnectionError('答案服务无法连接，请重新开始。')); }
   });
 }

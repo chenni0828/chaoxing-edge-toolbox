@@ -6,11 +6,15 @@ import { disabled, imageAddress, isPageVisible, normalizeText, signature, visibl
 } from './shared';
 
 const documents = new WeakMap<Document, string>();
-const excluded = 'script,style,noscript,iframe,textarea,input,select,button,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
+const excludedAreas = 'script,style,noscript,iframe,textarea,input,select,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
+const excluded = `${excludedAreas},button`;
+const choiceRows = 'li,.answer_item,.answerItem';
+const choiceLabel = '.before,.answerTag,.option-letter';
+const choiceInputs = 'input[type=radio],input[type=checkbox]';
 
 /** Only question-owned content is read; answer/editing areas are deliberately omitted. */
 type TextReads = Map<Node, QuestionTextRead & { original: string }>;
-function questionText(element: Element, images: string[], omitChoices = false, reads?: TextReads): string {
+function questionText(element: Element, images: string[], omitChoices = false, reads?: TextReads, remainingChoiceImages?: Set<Element>): string {
   function walk(node: Node): string {
     if (node.nodeType === 3) {
       const result = readQuestionTextDetails(node);
@@ -24,9 +28,14 @@ function questionText(element: Element, images: string[], omitChoices = false, r
     if (current.tagName === 'MJX-CONTAINER' || current.tagName === 'MATH') {
       // MathJax SVG output has no readable text nodes; the original TeX is the only faithful source.
       const latex = current.getAttribute('data-latex') ?? current.querySelector('[data-latex]')?.getAttribute('data-latex') ?? current.getAttribute('alttext');
-      if (latex?.trim()) return `$${latex.trim()}$`;
+      if (latex?.trim()) {
+        // The source formula already represents its rendered fallback images.
+        if (remainingChoiceImages?.size) current.querySelectorAll('img').forEach(image => remainingChoiceImages.delete(image));
+        return `$${latex.trim()}$`;
+      }
     }
     if (current.tagName === 'IMG') {
+      if (remainingChoiceImages && !remainingChoiceImages.delete(current)) return '';
       const url = imageAddress(current);
       if (!url) return '[图片地址不可用]';
       if (!images.includes(url)) images.push(url);
@@ -45,25 +54,67 @@ function kindFor(number: number): QuestionKind {
       : number === 14 ? 'fill' : number === 15 ? 'reader' : number === 17 ? 'program' : 'unsupported';
 }
 function ancestorState(element: HTMLElement, root: Element): Element {
-  const row = element.closest('li,.answer_item,.answerItem');
-  if (row && row !== root) return row;
+  const row = element.closest(choiceRows);
+  if (row && row !== root && root.contains(row)) return row;
   const parent = element.parentElement;
   return parent && parent !== root && parent.querySelectorAll('.answer_p').length <= 1 ? parent : element;
 }
-function makeChoices(nodes: HTMLElement[], root: Element, images: string[], child = false, reads?: TextReads): ChoiceControl[] {
+function examChoiceBoundary(body: Element, root: Element): Element {
+  const row = body.closest(choiceRows);
+  if (row && row !== root && root.contains(row)) return row;
+  const group = body.closest('.answerBg');
+  return group && root.contains(group) ? group : body;
+}
+
+function examChoiceImages(root: Element, bodies: HTMLElement[]): Set<Element> {
+  const images = root.querySelectorAll('img');
+  if (!images.length) return new Set();
+  const rows = bodies.map(body => examChoiceBoundary(body, root));
+  return new Set(Array.from(images).filter(image => {
+    const group = image.closest('.answerBg');
+    if (!(group && root.contains(group)) && !rows.some(row => row.contains(image))) return false;
+    if (image.closest('.questionLi') !== root || image.closest(`${excludedAreas},${choiceLabel},.ri,.wr`) || !visible(image)) return false;
+    // The option itself can be a button or carry the selected-state class.
+    const control = image.closest('button,.saveSingleSelect[data],[class^="check_answer"],[class*=" check_answer"]');
+    return !control || control.matches('.answer_p') || Boolean(control.querySelector('.answer_p'));
+  }));
+}
+
+/** Read the clickable body and its adjacent illustrations in document order. */
+function examChoiceParts(body: HTMLElement, root: Element, remaining: Set<Element>): Element[] {
+  const boundary = examChoiceBoundary(body, root);
+  let scope: Element = body;
+  while (scope !== boundary) {
+    const parent = scope.parentElement!;
+    if (parent.querySelectorAll('.answer_p').length !== 1 || parent.querySelectorAll(choiceInputs).length > 1
+        || parent.querySelectorAll('.saveSingleSelect[data]').length > 1) break;
+    scope = parent;
+  }
+  if (scope === body) return [body];
+  return Array.from(scope.querySelectorAll('.answer_p,img')).filter(part =>
+    part === body || (remaining.has(part) && !body.contains(part)));
+}
+
+function makeChoices(nodes: HTMLElement[], root: Element, images: string[], child = false, reads?: TextReads, remainingImages?: Set<Element>): ChoiceControl[] {
   const used = new Set<Element>();
   return nodes.flatMap((element): ChoiceControl[] => {
     const state = child ? element : ancestorState(element, root);
     if (used.has(state)) return [];
     const index = used.size;
     used.add(state);
-    const inputs = Array.from(state.querySelectorAll<HTMLInputElement>('input[type=radio],input[type=checkbox]'));
+    const inputs = Array.from(state.querySelectorAll<HTMLInputElement>(choiceInputs));
     const input = inputs.length === 1 ? inputs[0] : undefined;
-    let text = questionText(element, images, false, reads);
+    const parts = remainingImages?.size ? examChoiceParts(element, root, remainingImages) : [element];
+    let bodyText = '';
+    let text = parts.map(part => {
+      const value = questionText(part, images, false, reads, remainingImages);
+      if (part !== element) return value;
+      bodyText = value;
+      return value.replace(/^\s*[A-Z][.．、:：)）]\s*/, '').trim();
+    }).filter(Boolean).join(' ');
     const letter = !child ? state.querySelector('.saveSingleSelect[data]')?.getAttribute('data') ?? '' : '';
-    const labelElement = state.querySelector('.before,.answerTag,.option-letter');
-    const label = child ? element.getAttribute('data') ?? '' : /^[A-Z]$/.test(letter) ? letter : /^\s*([A-Z])(?:[.．、:：)）]|\s|$)/.exec(labelElement?.textContent ?? text)?.[1] ?? String.fromCharCode(65 + index);
-    text = text.replace(/^\s*[A-Z][.．、:：)）]\s*/, '').trim();
+    const labelElement = state.querySelector(choiceLabel);
+    const label = child ? element.getAttribute('data') ?? '' : /^[A-Z]$/.test(letter) ? letter : /^\s*([A-Z])(?:[.．、:：)）]|\s|$)/.exec(labelElement?.textContent ?? bodyText)?.[1] ?? String.fromCharCode(65 + index);
     if (!text && state.querySelector('.ri')) text = '正确';
     if (!text && state.querySelector('.wr')) text = '错误';
     return [{ option: { id: `option-${index + 1}`, label, text }, element, input, state }];
@@ -186,7 +237,9 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
   const program = kind === 'program' ? programControl(win, root, sourceId) : undefined;
   const choiceNodes = chapter ? Array.from(root.querySelectorAll<HTMLElement>('ul li .after,ul li label:not(.before)'))
     : Array.from(root.querySelectorAll<HTMLElement>('.answerBg .answer_p'));
-  const choices = ['single', 'multiple', 'judgement'].includes(kind) ? makeChoices(choiceNodes, root, images, false, reads) : [];
+  const isChoice = ['single', 'multiple', 'judgement'].includes(kind);
+  const remainingImages = isChoice && !chapter ? examChoiceImages(root, choiceNodes) : undefined;
+  const choices = isChoice ? makeChoices(choiceNodes, root, images, false, reads, remainingImages) : [];
   const texts = kind === 'completion' ? textControls(win, root, chapter) : [];
   const matches = kind === 'line' ? matchControls(root, chapter, images, reads) : [];
   const children = ['reader', 'fill'].includes(kind) ? Array.from(root.querySelectorAll<HTMLElement>(kind === 'reader' ? '.reading_answer' : '.filling_answer')).map((child, i) => ({
@@ -205,7 +258,8 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     if (program.languageId === '-1' || program.language === '未指定') reason = '请先在页面上选择程序语言。';
     else if (program.waiting) reason = root.querySelector('.ace_editor,.monaco-editor') ? '当前程序题编辑器模板暂不支持。' : '编程编辑器尚未就绪，请稍候重新读取。';
   } else if (root.querySelector('.CodeMirror,.ace_editor,.monaco-editor,.codeEditWrap,.proceduralQue')) reason = '专用编程编辑器暂不支持。';
-  if (['single', 'multiple', 'judgement'].includes(kind) && (choices.length < 2 || choices.some(item => !item.option.text))) reason = '选项结构不完整。';
+  if (isChoice && (choices.length < 2 || choices.some(item => !item.option.text))) reason = '选项结构不完整。';
+  if (remainingImages?.size) reason = '有配图无法确定属于哪个选项，请核对原题。';
   if (kind === 'completion' && (!texts.length || texts.some(item => item.waiting))) reason = '文本答题控件未就绪或结构暂不支持。';
   if (kind === 'line' && (!matches.length || matches.some(item => !item.options.length || item.options.some(option => !option.value)))) reason = '连线控件结构不完整。';
   if (['fill', 'reader'].includes(kind) && (!children.length || children.some(child => child.choices.length < 2))) reason = '阅读／完形子题结构不完整。';
@@ -221,7 +275,7 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     } } : {}),
   };
   // Include original question-only text so different undecoded codes cannot share a placeholder identity.
-  snapshot.fingerprint = signature(JSON.stringify([snapshot.kind, snapshot.stem, snapshot.options, snapshot.fields, snapshot.children, snapshot.images, snapshot.program,
+  snapshot.fingerprint = signature(JSON.stringify([snapshot.kind, snapshot.stem, snapshot.options, snapshot.fields, snapshot.children, snapshot.images, snapshot.program, snapshot.reason,
     signature(JSON.stringify(textReads.map(read => read.original)))]));
   // An unsupported oversized question still needs a transportable explanation.
   // No partially truncated image set may become an answer request.

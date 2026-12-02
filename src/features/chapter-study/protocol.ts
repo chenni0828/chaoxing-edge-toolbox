@@ -1,4 +1,6 @@
 import { STUDY_RATES, type StudyPageRequest, type StudyPageResult, type StudyPreferences, type StudySession, type StudyTaskProgress, type StudyNotice } from './types';
+import { isPreparedQuestion } from '../question-answer/protocol';
+import type { PreparedQuestion } from '../question-answer/types';
 
 export const STUDY_PORT = 'toolbox:chapter-study:frame';
 export const STUDY_WAKE = 'toolbox:chapter-study:wake';
@@ -7,11 +9,22 @@ const taskTypes = new Set(['video', 'courseware', 'audio-ppt', 'book', 'hyperlin
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const short = (value: unknown, max = 500): value is string => typeof value === 'string' && value.length <= max;
 export const isStudyId = (value: unknown): value is string => typeof value === 'string' && /^[\w:-]{1,200}$/.test(value);
+export function isStudyQuizQuestion(value: unknown): value is PreparedQuestion {
+  if (!isPreparedQuestion(value)) return false;
+  const q = value.question;
+  return q.supported && ['single', 'multiple', 'judgement'].includes(q.kind) && Boolean(q.key && q.fingerprint)
+    && Boolean(q.stem.trim() || q.images.length) && !q.textRecognition && !q.program && !q.fields.length && !q.children.length
+    && q.images.length === value.images.length && q.options.length >= 2 && q.options.length <= 60
+    && q.options.every(option => Boolean(option.id && (option.text.trim() || q.images.length)))
+    && new Set(q.options.map(option => option.id)).size === q.options.length;
+}
 export function isStudyProgress(value: unknown): value is StudyTaskProgress {
-  return record(value) && isStudyId(value.runId) && short(value.taskKey, 300) && isStudyId(value.documentKey)
-    && Number.isSafeInteger(value.sequence) && (value.sequence as number) > 0
-    && typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'manual-play'].includes(value.phase)
-    && short(value.message);
+  if (!record(value) || !isStudyId(value.runId) || !short(value.taskKey, 300) || !isStudyId(value.documentKey)
+      || !Number.isSafeInteger(value.sequence) || (value.sequence as number) <= 0) return false;
+  if (value.phase === 'quiz-request' || value.phase === 'quiz-cancel') {
+    return isStudyId(value.quizId) && (value.phase === 'quiz-cancel' || isStudyQuizQuestion(value.prepared));
+  }
+  return typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'manual-play', 'video-quiz'].includes(value.phase) && short(value.message);
 }
 export function progressMatches(progress: StudyTaskProgress, request: StudyPageRequest): boolean {
   return request.action === 'run' && progress.runId === request.runId
@@ -24,7 +37,7 @@ export function isStudyNotice(value: unknown): value is StudyNotice {
 export function isStudyPreferences(value: unknown): value is StudyPreferences {
   return record(value) && value.version === 1 && typeof value.startMode === 'string' && ['first-unfinished', 'current-forward'].includes(value.startMode)
     && typeof value.muted === 'boolean' && STUDY_RATES.some(rate => rate === value.playbackRate)
-    && (value.videoQuiz === undefined || value.videoQuiz === 'random' || value.videoQuiz === 'ignore')
+    && (value.videoQuiz === undefined || value.videoQuiz === 'random' || value.videoQuiz === 'ignore' || value.videoQuiz === 'answer')
     && (value.autoResume === undefined || typeof value.autoResume === 'boolean')
     && (value.chapterAnswer === undefined || typeof value.chapterAnswer === 'boolean')
     && (value.chapterAnswerFinish === undefined || value.chapterAnswerFinish === 'save' || value.chapterAnswerFinish === 'submit' || value.chapterAnswerFinish === 'stay');
@@ -36,6 +49,13 @@ export function isStudyPageRequest(value: unknown): value is StudyPageRequest {
   switch (value.action) {
     case 'inspect': case 'refresh': return true;
     case 'configure': return isStudyPreferences(value.preferences);
+    case 'quiz-reply': {
+      if (!isStudyId(value.runId) || !short(value.taskKey, 300) || !isStudyId(value.documentKey) || !isStudyId(value.quizId)) return false;
+      if (value.decision === 'random' || value.decision === 'cancel') return value.answer === undefined;
+      const answer = value.answer;
+      return value.decision === 'answer' && record(answer) && Object.keys(answer).length === 1 && Array.isArray(answer.choices)
+        && answer.choices.length > 0 && answer.choices.length <= 60 && answer.choices.every(id => short(id, 1000) && Boolean(id));
+    }
     case 'run': return isStudyId(value.runId) && short(value.taskKey, 300) && isStudyId(value.documentKey) && isStudyPreferences(value.preferences)
       && (value.verifiedJobId === undefined || short(value.verifiedJobId, 100))
       && (value.resumeOnly === undefined || typeof value.resumeOnly === 'boolean');

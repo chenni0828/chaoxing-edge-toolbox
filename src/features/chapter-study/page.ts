@@ -1,17 +1,19 @@
 import type { FeatureController } from '../../core/feature-manager';
 import { discoverStudyTasks, readStudyDocumentKey, type StudyPageWindow } from './discovery';
-import { findStudyMedia, runStudyTask } from './jobs';
+import { runStudyTask, type StudyMediaControl } from './jobs';
 import { installStudyRateHook } from './rate-hook';
 import { StudyTaskScope } from './task-scope';
-import { defaultStudyPreferences, normalizeStudyPreferences, type StudyPageRequest, type StudyPageResult, type StudyProgressReporter, type StudyTaskProgress } from './types';
+import { isStudyQuizQuestion } from './protocol';
+import type { VideoQuizResolver } from './video-quiz';
+import { defaultStudyPreferences, normalizeStudyPreferences, type StudyPageRequest, type StudyPageResult, type StudyProgressReporter, type StudyQuizEvent, type StudyQuizReply, type StudyTaskProgress } from './types';
 
-interface ActiveStudyTask {
+interface ActiveStudyTask extends StudyMediaControl {
   runId: string;
   taskKey: string;
-  type: string;
   scope: StudyTaskScope;
   result: Promise<StudyPageResult>;
   progress?: StudyTaskProgress;
+  quiz?: { event: StudyQuizEvent; finish(reply?: StudyQuizReply): void };
   reporters: Set<StudyProgressReporter>;
 }
 interface InstalledStudyPage extends FeatureController { handle(request: StudyPageRequest, report?: StudyProgressReporter): Promise<StudyPageResult> }
@@ -126,18 +128,9 @@ export function installChapterStudy(window: Window): FeatureController {
       if (disposed) return { ok: false, error: '章节学习控制器已经释放，请刷新页面。' };
       if (request.action === 'configure') {
         const next = normalizeStudyPreferences(request.preferences);
-        const mutedChanged = preferences.muted !== next.muted;
-        const rateChanged = preferences.playbackRate !== next.playbackRate;
         preferences = next;
-        // 运行期间更改倍速或静音，立即应用到正在播放的媒体。
-        if (active?.type === 'video') {
-          const media = findStudyMedia(win.document);
-          if (media) {
-            if (mutedChanged) media.muted = preferences.muted;
-            if (rateChanged) media.playbackRate = preferences.playbackRate;
-          }
-        }
         rateHook.setEnabled(enabled);
+        await active?.updateMediaPreferences?.(next);
         return { ok: true };
       }
       if (request.action === 'inspect') {
@@ -146,6 +139,16 @@ export function installChapterStudy(window: Window): FeatureController {
           chapterId: discovery.chapterId, attachmentJobIds: discovery.attachmentJobIds, warning: discovery.warning };
         const warning = [snapshot.warning, rateHook.warning()].filter(Boolean).join(' ');
         return { ok: true, snapshot: { ...snapshot, ...(warning ? { warning } : {}) } };
+      }
+      if (request.action === 'quiz-reply') {
+        const quiz = active?.quiz;
+        if (!enabled || !active || !quiz || active.runId !== request.runId || active.taskKey !== request.taskKey
+            || request.documentKey !== documentKey() || quiz.event.quizId !== request.quizId) {
+          return { ok: false, error: '视频或弹题已变更。' };
+        }
+        active.scope.check();
+        quiz.finish(request);
+        return { ok: true };
       }
       if (request.action === 'cancel') {
         cancel(request.runId);
@@ -167,7 +170,11 @@ export function installChapterStudy(window: Window): FeatureController {
       if (request.documentKey !== documentKey()) return { ok: false, error: '任务页面已变更，已阻止过期操作。' };
       if (cancelledRuns.has(request.runId)) return { ok: false, outcome: { status: 'skipped', message: '本次学习已取消。' } };
       if (active?.runId === request.runId && active.taskKey === request.taskKey) {
-        if (report) { active.reporters.add(report); if (active.progress) report(active.progress); }
+        if (report) {
+          active.reporters.add(report);
+          const events = [active.progress, active.quiz?.event].filter((item): item is StudyTaskProgress => !!item);
+          for (const event of events.sort((a, b) => a.sequence - b.sequence)) report(event);
+        }
         return active.result;
       }
       if (active) return { ok: false, error: '本页面还有任务未结束，请先暂停后重试。' };
@@ -181,20 +188,43 @@ export function installChapterStudy(window: Window): FeatureController {
       rateHook.setEnabled(true);
       const scope = new StudyTaskScope(win, () => !disposed && enabled && documentKey() === request.documentKey
         && (!entry.element || entry.element.isConnected));
-      const pending: ActiveStudyTask = { runId: request.runId, taskKey: request.taskKey, type: entry.task.type, scope,
+      const pending: ActiveStudyTask = { runId: request.runId, taskKey: request.taskKey, scope,
         result: Promise.resolve({ ok: true }), reporters: new Set(report ? [report] : []) };
       active = pending;
       let sequence = 0;
+      const identity = { runId: request.runId, taskKey: request.taskKey, documentKey: request.documentKey };
+      const publish: StudyProgressReporter = event => { for (const listener of pending.reporters) listener(event); };
+      const resolveQuiz: VideoQuizResolver = async (prepared, signal) => {
+        scope.check();
+        if (signal.aborted || active !== pending) throw new DOMException('视频弹题已取消。', 'AbortError');
+        if (!isStudyQuizQuestion(prepared)) return undefined;
+        pending.quiz?.finish();
+        const quizId = `quiz-${sequence + 1}`;
+        const event: StudyQuizEvent = { ...identity, sequence: ++sequence, quizId, phase: 'quiz-request', prepared };
+        return new Promise((resolve, reject) => {
+          const abort = () => finish();
+          const finish = (reply?: StudyQuizReply) => {
+            if (pending.quiz?.event !== event) return;
+            pending.quiz = undefined;
+            signal.removeEventListener('abort', abort);
+            if (!reply || reply.decision === 'cancel') reject(new DOMException('视频弹题已取消。', 'AbortError'));
+            else resolve(reply.decision === 'answer' ? reply.answer : undefined);
+            publish({ ...identity, sequence: ++sequence, quizId, phase: 'quiz-cancel' });
+          };
+          pending.quiz = { event, finish };
+          signal.addEventListener('abort', abort, { once: true });
+          publish(event);
+        });
+      };
       pending.result = (async (): Promise<StudyPageResult> => {
         try {
           return { ok: true, outcome: await runStudyTask(entry, scope, () => preferences, (phase, message) => {
             scope.check();
             if (active !== pending) return;
-            const progress: StudyTaskProgress = { runId: request.runId, taskKey: request.taskKey,
-              documentKey: request.documentKey, sequence: ++sequence, phase, message };
+            const progress: StudyTaskProgress = { ...identity, sequence: ++sequence, phase, message };
             pending.progress = progress;
-            for (const listener of pending.reporters) listener(progress);
-          }) };
+            publish(progress);
+          }, pending, resolveQuiz) };
         } catch (error) {
           if (scope.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
             return { ok: true, outcome: { status: 'skipped', message: '本次学习已取消，未继续播放或翻页。' } };
@@ -202,6 +232,7 @@ export function installChapterStudy(window: Window): FeatureController {
           return { ok: true, outcome: { status: 'attention', message: '页面接口执行失败，已暂停，请手动检查当前任务。' } };
         } finally {
           scope.close();
+          pending.quiz?.finish();
           pending.reporters.clear();
           if (active === pending) active = undefined;
         }

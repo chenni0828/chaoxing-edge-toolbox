@@ -1,4 +1,5 @@
 import { observeChapterPage, readChapterPage, type ChapterPageSnapshot } from './adapters/chapter';
+import { createVideoQuizSession, type ResolveVideoQuiz } from './video-quiz-answer';
 import {
   defaultStudyPreferences, normalizeStudyPreferences,
   type ChapterTestOutcome, type StudyController, type StudyPreferences, type StudyRuntime, type StudySession, type StudyState, type StudyTarget, type StudyNotice,
@@ -11,6 +12,7 @@ export interface StudyDependencies {
   isEnabled(): boolean;
   runtime: StudyRuntime;
   chapterTestHandler?: ChapterTestHandler;
+  resolveVideoQuiz?: ResolveVideoQuiz;
 }
 interface Worker {
   abort: AbortController;
@@ -39,13 +41,14 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** One tab owns the queue; frame workers only execute explicitly addressed tasks. */
-export function createStudyController({ document: doc, isEnabled, runtime, chapterTestHandler }: StudyDependencies): StudyController {
+export function createStudyController({ document: doc, isEnabled, runtime, chapterTestHandler, resolveVideoQuiz }: StudyDependencies): StudyController {
   const handleChapterTest: ChapterTestHandler = chapterTestHandler ?? (async () => ({ status: 'skipped', message: '章节测验需手动完成。' }));
   const listeners = new Set<(state: StudyState) => void>();
   let preferences = defaultStudyPreferences();
   let state: StudyState = { phase: 'disabled', running: false, message: '章节学习已关闭。', chapterTitle: '', completed: 0, skipped: [], preferences };
   let session: StudySession | undefined;
   let worker: Worker | undefined;
+  let videoQuiz: ReturnType<typeof createVideoQuizSession> | undefined;
   let disposed = false;
   let pageHidden = false;
   let initialized = false;
@@ -236,10 +239,18 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
           message: `正在学习：${target.title || title}${playerWarning ? `；${playerWarning}` : ''}`, taskType: target.type });
         let progressSequence = 0;
         let waitingForVerification = false;
-        const outcome = await runtime.runTask(target, current.runId, { ...preferences }, signal, progress => {
-          if (progress.runId !== current.runId || progress.taskKey !== target.key || progress.documentKey !== target.documentKey
-            || progress.sequence <= progressSequence) return;
+        const taskPreferences = { ...preferences };
+        const quiz = target.type === 'video' ? createVideoQuizSession(signal, resolveVideoQuiz, () => {
+          try { assertCurrent(current); return taskPreferences.videoQuiz === 'answer'; } catch { return false; }
+        }, command => runtime.replyVideoQuiz(target, command, signal), message => {
+          emit({ phase: 'video-quiz', running: true, message });
+        }) : undefined;
+        videoQuiz = quiz;
+        const outcome = await runtime.runTask(target, current.runId, taskPreferences, signal, progress => {
+          if (progress.runId !== current.runId || progress.taskKey !== target.key || progress.documentKey !== target.documentKey) return;
           try { assertCurrent(current); } catch { return; }
+          if (progress.phase === 'quiz-request' || progress.phase === 'quiz-cancel') { quiz?.receive(progress); return; }
+          if (progress.sequence <= progressSequence) return;
           progressSequence = progress.sequence;
           emit({ phase: progress.phase === 'playing' ? 'running' : progress.phase, running: true, message: progress.message });
           if (progress.phase === 'verification') {
@@ -249,6 +260,9 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
             waitingForVerification = false;
             notice(current.runId, 'clear');
           }
+        }).finally(() => {
+          quiz?.dispose();
+          if (videoQuiz === quiz) videoQuiz = undefined;
         });
         assertCurrent(current);
         if (waitingForVerification) notice(current.runId, 'clear');
@@ -495,6 +509,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       }
       enabled = next;
     },
+    answerSettingsChanged() { videoQuiz?.invalidate(); },
     async updatePreferences(next) {
       const normalized = normalizeStudyPreferences(next);
       await runtime.writePreferences(normalized);

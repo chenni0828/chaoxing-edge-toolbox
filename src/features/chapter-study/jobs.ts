@@ -3,13 +3,16 @@
  * 只依赖平台公开的 DOM 结构与播放器接口，无法继续时保留人工处理。
  */
 import type { DiscoveredStudyTask, StudyPageWindow } from './discovery';
+import { StudyMediaSettings } from './media-settings';
 import { findPdfReaderFrame, isPdfCoursewareWindow, scrollPdfReaderToBottom } from './pdf-reader';
 import { StudyTaskScope } from './task-scope';
-import type { StudyPreferences, StudyTaskOutcome, StudyTaskProgress } from './types';
+import type { StudyPlaybackPhase, StudyPreferences, StudyTaskOutcome } from './types';
+import { watchVideoQuiz, type VideoQuizResolver } from './video-quiz';
 
 const attention = (message: string): StudyTaskOutcome => ({ status: 'attention', message });
 const acted = (message: string): StudyTaskOutcome => ({ status: 'acted', message });
-type ReportProgress = (phase: StudyTaskProgress['phase'], message: string) => void;
+type ReportProgress = (phase: StudyPlaybackPhase, message: string) => void;
+export interface StudyMediaControl { updateMediaPreferences?: (preferences: StudyPreferences) => Promise<void> }
 
 /**
  * 按 URL 定位学习顶层页面（而不是按 frame 嵌套），人脸检查统一在该文档上执行，
@@ -77,29 +80,6 @@ export function findStudyMedia(doc: Document): HTMLMediaElement | null {
     ?? doc.querySelector<HTMLMediaElement>('video,audio');
 }
 
-/** Click the platform's own speed entry so the control bar stays in sync. */
-function clickRateControl(doc: Document, rate: number): boolean {
-  const match = Array.from(doc.querySelectorAll<HTMLElement>('.speedList [rate]'))
-    .find(entry => Math.abs(Number.parseFloat(entry.getAttribute('rate') ?? '') - rate) < 0.01);
-  if (!match) return false;
-  const list = match.closest<HTMLElement>('.speedList');
-  const bar = list?.closest<HTMLElement>('.controlsBar') ?? doc.querySelector<HTMLElement>('.controlsBar');
-  if (bar) bar.style.display = 'block';
-  if (list) list.style.display = 'block';
-  match.click();
-  return true;
-}
-
-/** Prefer the platform control; fall back to the media element when it is absent or ignored. */
-async function applyStudyRate(doc: Document, media: HTMLMediaElement, rate: number, wait: (ms: number) => Promise<void>, syncControl = false): Promise<void> {
-  if (!syncControl && Math.abs(media.playbackRate - rate) < 0.01) return;
-  if (clickRateControl(doc, rate)) {
-    await wait(120);
-    if (Math.abs(media.playbackRate - rate) < 0.01) return;
-  }
-  media.playbackRate = rate;
-}
-
 /** 运行期间保持平台控制栏可见。 */
 function fixedVideoProgress(doc: Document): HTMLElement | null {
   const bar = doc.querySelector<HTMLElement>('.vjs-control-bar');
@@ -116,23 +96,6 @@ async function waitForStudyMedia(scope: StudyTaskScope, doc: Document): Promise<
     await scope.wait(200);
   }
   return undefined;
-}
-
-/** 视频内题目使用独立循环，与播放流程解耦，每 3 秒执行一次。 */
-async function runVideoQuizLoop(scope: StudyTaskScope, doc: Document): Promise<void> {
-  for (;;) {
-    if (doc.querySelector('#videoquiz-submit')) {
-      const options = Array.from(doc.querySelectorAll<HTMLElement>('.ans-videoquiz-opt label'));
-      options[Math.floor(Math.random() * options.length)]?.click();
-      doc.querySelector<HTMLElement>('#videoquiz-submit')?.click();
-      await scope.wait(3000);
-      doc.querySelector('#video .ans-videoquiz')?.remove();
-      for (const component of doc.querySelectorAll<HTMLElement>('.x-component-default')) {
-        component.style.display = 'none';
-      }
-    }
-    await scope.wait(3000);
-  }
 }
 
 type MediaPlayResult = { ok: true } | { ok: false; message: string; blocked?: boolean };
@@ -159,25 +122,16 @@ async function playWithAutoplayResult(media: HTMLMediaElement): Promise<MediaPla
  * 音视频任务：等待媒体、应用倍速与静音、监听暂停与结束。
  * 任务 scope 负责取消与计时器清理，文档卸载时也能安全退出。
  */
-async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, preferences: () => StudyPreferences, report: ReportProgress): Promise<StudyTaskOutcome> {
+async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, preferences: () => StudyPreferences, report: ReportProgress, control?: StudyMediaControl, resolveQuiz?: VideoQuizResolver): Promise<StudyTaskOutcome> {
   const doc = entry.owner.document;
   const media = await waitForStudyMedia(scope, doc);
   if (!media) return attention('3 分钟内没有找到可播放的音视频，请刷新或手动处理。');
   if (!doc.querySelector('#video,#audio')) return attention('视频检测不到，请尝试刷新或者手动切换下一章。');
   const activeMedia = media;
-  const originalRate = activeMedia.playbackRate;
-  const originalMuted = activeMedia.muted;
   const originalAutoplay = activeMedia.autoplay;
-  let appliedRate = preferences().playbackRate;
-  let requestedRate = appliedRate;
-  let fallbackRate: number | undefined;
-  const appliedMuted = preferences().muted;
+  const mediaSettings = new StudyMediaSettings(activeMedia, scope, preferences());
   const bar = doc.querySelector<HTMLElement>('.vjs-control-bar');
   const previousOpacity = bar?.style.opacity;
-  const speedList = doc.querySelector<HTMLElement>('.speedList');
-  const controlsBar = speedList?.closest<HTMLElement>('.controlsBar') ?? doc.querySelector<HTMLElement>('.controlsBar');
-  const previousSpeedDisplay = speedList?.style.display;
-  const previousControlsDisplay = controlsBar?.style.display;
   // 单个视频的弹题策略在开始时就固定，修改从下一个视频生效。
   const quizPolicy = preferences().videoQuiz;
 
@@ -191,41 +145,32 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     let ignoredDialog = '';
     let reloadCleanup: (() => void) | undefined;
     let faceWait: Promise<boolean> | undefined;
-    let lastProgress = '';
+    let quiz: ReturnType<typeof watchVideoQuiz> | undefined;
+    let quizWasShown = false;
+    let lastProgress: { phase: StudyPlaybackPhase; message: string } | undefined;
     const timers: { reload?: number; start?: number; skip?: number } = {};
     const hasFace = () => hasFaceRecognition(entry.owner) || hasNewFaceRecognition(entry.owner);
     const progress: ReportProgress = (phase, message) => {
-      if (settled || scope.signal.aborted || lastProgress === `${phase}:${message}`) return;
+      if (settled || scope.signal.aborted || (lastProgress?.phase === phase && lastProgress.message === message)) return;
       scope.check();
-      lastProgress = `${phase}:${message}`;
+      lastProgress = { phase, message };
       report(phase, message);
     };
     const onPlaying = () => {
-      if (!hasFace() && !recovering) progress('playing', `音视频正在播放（${activeMedia.playbackRate} 倍速）。`);
+      if (!hasFace() && !recovering && !quiz?.isBlocking()) progress('playing', `音视频正在播放（${mediaSettings.describeRate()}）。`);
     };
-
-    // 降档只属于当前视频；仅用户主动改变倍速时才解除，静音等设置不影响它。
-    function effectiveRate(): number {
-      const selected = preferences().playbackRate;
-      if (selected !== requestedRate) {
-        requestedRate = selected;
-        fallbackRate = undefined;
+    const onRateChange = () => {
+      mediaSettings.observeRate();
+      if (settled || scope.signal.aborted || activeMedia.ended) return;
+      if (!activeMedia.paused) onPlaying();
+      else if (lastProgress?.phase === 'manual-play' && !recovering && !hasFace() && !quiz?.isBlocking()) {
+        progress('manual-play', `音视频已暂停（${mediaSettings.describeRate()}），请手动播放。`);
       }
-      return Math.min(selected, fallbackRate ?? selected);
-    }
-
-    async function applyRate(syncControl = false): Promise<void> {
-      scope.check();
-      appliedRate = effectiveRate();
-      await applyStudyRate(doc, activeMedia, appliedRate, async ms => {
-        const generation = playbackGeneration;
-        await scope.wait(ms);
-        if (generation !== playbackGeneration) throw new DOMException('播放尝试已被替换。', 'AbortError');
-      }, syncControl);
-      scope.check();
-      // 等待平台菜单期间可能收到新的倍速配置。
-      if (appliedRate !== effectiveRate()) await applyRate();
-    }
+    };
+    if (control) control.updateMediaPreferences = async next => {
+      await mediaSettings.update(next);
+      onRateChange();
+    };
 
     function cleanup(): void {
       if (cleaned) return;
@@ -234,11 +179,14 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       if (timers.reload !== undefined) entry.owner.clearInterval(timers.reload);
       if (timers.start !== undefined) entry.owner.clearTimeout(timers.start);
       if (timers.skip !== undefined) entry.owner.clearTimeout(timers.skip);
+      quiz?.dispose();
       reloadCleanup?.();
       activeMedia.removeEventListener('pause', playFunction);
       activeMedia.removeEventListener('ended', onEnded);
       activeMedia.removeEventListener('error', onError);
       activeMedia.removeEventListener('playing', onPlaying);
+      activeMedia.removeEventListener('ratechange', onRateChange);
+      if (control) delete control.updateMediaPreferences;
       scope.signal.removeEventListener('abort', cancelled);
       activeMedia.autoplay = originalAutoplay;
       // Remove the pause listener before pausing so cleanup cannot schedule a new play.
@@ -246,10 +194,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         try { activeMedia.pause(); } catch { /* The document may already be unloading. */ }
       }
       if (bar && bar.style.opacity === '1') bar.style.opacity = previousOpacity ?? '';
-      if (speedList && speedList.style.display === 'block') speedList.style.display = previousSpeedDisplay ?? '';
-      if (controlsBar && controlsBar.style.display === 'block') controlsBar.style.display = previousControlsDisplay ?? '';
-      if (activeMedia.playbackRate === appliedRate) activeMedia.playbackRate = originalRate;
-      if (activeMedia.muted === appliedMuted) activeMedia.muted = originalMuted;
+      mediaSettings.restore();
     }
 
     function finish(outcome: StudyTaskOutcome): void {
@@ -267,8 +212,20 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     }
 
     function onEnded(): void {
-      if (recovering) return;
+      if (recovering || quiz?.isBlocking()) return;
       finish(acted('音视频播放结束，等待目录绿勾确认。'));
+    }
+
+    function onQuizState(blocked: boolean, message: string): void {
+      if (settled || scope.signal.aborted) return;
+      if (blocked) {
+        quizWasShown = true;
+        if (!activeMedia.paused && !activeMedia.ended) activeMedia.pause();
+        if (!hasFace()) progress('video-quiz', message);
+      } else if (activeMedia.ended) onEnded();
+      else if (!activeMedia.paused) onPlaying();
+      else if (preferences().autoResume) void playFunction();
+      else progress('manual-play', '视频题已结束，自动续播已关闭，请手动播放。');
     }
 
     function skipFailedMedia(): void {
@@ -286,6 +243,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         const complete = (ready: boolean): void => {
           if (finished) return;
           finished = true;
+          mediaSettings.setReloading(false);
           entry.owner.clearTimeout(timeout);
           activeMedia.removeEventListener('loadedmetadata', onReady);
           activeMedia.removeEventListener('error', onFailure);
@@ -315,6 +273,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
           }
           // 禁止 load() 自身的 autoplay，保证关闭续播时仍然停在原位置。
           activeMedia.autoplay = false;
+          mediaSettings.setReloading(true);
           activeMedia.load();
         } catch { complete(false); }
       });
@@ -333,7 +292,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     }
 
     async function recoverMedia(): Promise<void> {
-      if (settled || scope.signal.aborted || timers.skip !== undefined) return;
+      if (settled || scope.signal.aborted || timers.skip !== undefined || quiz?.isBlocking()) return;
       if (recovering) { recoveryFailed = true; return; }
       recovering = true;
       playbackGeneration += 1;
@@ -342,37 +301,36 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       try {
         for (;;) {
           scope.check();
-          const failedRate = effectiveRate();
-          if (failedRate <= 1) { skipFailedMedia(); return; }
-          fallbackRate = failedRate > 2 ? 2 : 1;
-          appliedRate = fallbackRate;
+          const lowerRate = mediaSettings.lowerRate();
+          if (lowerRate === undefined) { skipFailedMedia(); return; }
           await waitForFace();
-          progress('recovering', `播放异常，正在降至 ${appliedRate} 倍速并恢复播放位置。`);
+          if (quiz?.isBlocking()) return;
+          progress('recovering', `播放异常，正在降至 ${lowerRate} 倍速并恢复播放位置。`);
           ignoredDialog = mediaLoadError(doc);
           activeMedia.pause();
-          activeMedia.playbackRate = appliedRate;
           recoveryFailed = false;
           const ready = await reloadMedia(position);
           scope.check();
           if (settled) return;
           if (!ready || recoveryFailed) continue;
-          await applyRate(true);
+          await mediaSettings.applyRate(true);
           if (!mediaLoadError(doc)) ignoredDialog = '';
           if (!preferences().autoResume) {
-            progress('manual-play', `已降至 ${appliedRate} 倍速并恢复位置，自动续播已关闭，请手动播放。`);
+            progress('manual-play', `已恢复播放位置（${mediaSettings.describeRate()}），自动续播已关闭，请手动播放。`);
             return;
           }
           await waitForFace();
           await scope.wait(1000);
           if (settled) return;
           if (!preferences().autoResume) { progress('manual-play', '验证已结束，自动续播已关闭，请手动播放。'); return; }
-          await applyRate();
+          await mediaSettings.applyRate();
+          if (quiz?.isBlocking()) return;
           const result = await playWithAutoplayResult(activeMedia);
           scope.check();
           if (settled) return;
           if (!result.ok && result.blocked) { finish(attention(result.message)); return; }
           if (!result.ok || recoveryFailed) continue;
-          progress('playing', `已恢复播放（${appliedRate} 倍速）。`);
+          if (!quiz?.isBlocking()) progress('playing', `已恢复播放（${mediaSettings.describeRate()}）。`);
           return;
         }
       } catch {
@@ -394,8 +352,9 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         progress('manual-play', '验证已结束，自动续播已关闭，请手动播放。');
         return;
       }
-      await applyRate();
-      if (settled || recovering || generation !== playbackGeneration || timers.skip !== undefined) return;
+      await mediaSettings.applyRate();
+      if (settled || recovering || generation !== playbackGeneration || timers.skip !== undefined || quiz?.isBlocking()
+          || (quizWasShown && !preferences().autoResume)) return;
       const result = await playWithAutoplayResult(activeMedia);
       if (settled || recovering || scope.signal.aborted || generation !== playbackGeneration) return;
       scope.check();
@@ -408,6 +367,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     async function playFunction(): Promise<void> {
       if (settled || scope.signal.aborted || recovering || resumePending || faceWait || timers.skip !== undefined) return;
       const face = hasFace();
+      if (!face && quiz?.isBlocking()) return;
       if (!preferences().autoResume && !face) return;
       resumePending = true;
       const generation = playbackGeneration;
@@ -436,6 +396,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     activeMedia.addEventListener('ended', onEnded);
     activeMedia.addEventListener('error', onError);
     activeMedia.addEventListener('playing', onPlaying);
+    activeMedia.addEventListener('ratechange', onRateChange);
     scope.signal.addEventListener('abort', cancelled, { once: true });
     // Install cleanup before the speed menu's asynchronous initialization can be cancelled.
     scope.add(cleanup);
@@ -444,9 +405,17 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       scope.check();
       if (settled) return;
       fixedVideoProgress(doc);
-      if (quizPolicy === 'random') void runVideoQuizLoop(scope, doc).catch(() => undefined);
+      if (quizPolicy !== 'ignore') {
+        quiz = watchVideoQuiz(doc, {
+          mode: quizPolicy, signal: scope.signal, resolve: resolveQuiz, onState: onQuizState,
+          isCurrent: () => {
+            if (settled || !activeMedia.isConnected || findStudyMedia(doc) !== activeMedia) return false;
+            try { scope.check(); return true; } catch { return false; }
+          },
+        });
+      }
       // “静音播放”直接映射到媒体元素的 muted 标志。
-      activeMedia.muted = appliedMuted;
+      mediaSettings.applyMute();
       // 每个音视频任务都从 0 开始播放，再在下一次调度时启动。
       activeMedia.currentTime = 0;
 
@@ -459,10 +428,10 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       }, 3000);
 
       const generation = playbackGeneration;
-      await applyRate();
+      await mediaSettings.applyRate();
       if (settled || generation !== playbackGeneration) return;
       timers.start = entry.owner.setTimeout(() => {
-        void playMedia().catch(() => { if (!settled && generation === playbackGeneration) void recoverMedia(); });
+        if (!quizWasShown) void playMedia().catch(() => { if (!settled && generation === playbackGeneration) void recoverMedia(); });
       }, 200);
     };
     void initialize().catch(error => {
@@ -604,10 +573,10 @@ async function runHyperlink(entry: DiscoveredStudyTask, scope: StudyTaskScope): 
   return acted('已触发链接阅读，等待目录绿勾确认。');
 }
 
-export async function runStudyTask(entry: DiscoveredStudyTask, scope: StudyTaskScope, preferences: () => StudyPreferences, report: ReportProgress = () => {}): Promise<StudyTaskOutcome> {
+export async function runStudyTask(entry: DiscoveredStudyTask, scope: StudyTaskScope, preferences: () => StudyPreferences, report: ReportProgress = () => {}, control?: StudyMediaControl, resolveQuiz?: VideoQuizResolver): Promise<StudyTaskOutcome> {
   scope.check();
   switch (entry.task.type) {
-    case 'video': return runMedia(entry, scope, preferences, report);
+    case 'video': return runMedia(entry, scope, preferences, report, control, resolveQuiz);
     case 'courseware': return runCourseware(entry.owner, scope);
     case 'audio-ppt': return runAudioPpt(entry.owner, scope);
     case 'book': return runBook(entry, scope);

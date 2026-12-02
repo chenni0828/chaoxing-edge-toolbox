@@ -11,6 +11,7 @@ export function mountQuestionBankSettings(root: HTMLElement): () => void {
       <div class="field"><label for="question-bank-token">题库配置或 Token</label><div class="input-action"><input id="question-bank-token" type="password" spellcheck="false" autocapitalize="none" autocomplete="off" maxlength="65536" placeholder="粘贴官网复制的题库配置，也可直接输入 Token" aria-describedby="question-bank-import-help" required disabled /><button type="button" class="secondary reveal-bank-token" aria-controls="question-bank-token" aria-pressed="false" disabled>显示</button></div><p class="field-help" id="question-bank-import-help">在 <a href="https://tk.enncy.cn/" target="_blank" rel="noopener noreferrer">言溪题库官网</a> 点击“复制题库配置”，将整段内容粘贴到此处，自动提取 Token 后点击保存。也支持直接填写 Token；仅保存在本机，学习平台网页无法读取。</p></div>
       <p class="field-help">保存时只申请 tk.enncy.cn 的访问权限，不查询题目。开始答题后将当前题干、选项和所需图片发送给言溪题库。</p>
       <div class="api-actions"><p class="bank-saved-status saved-status" aria-live="polite">正在读取题库设置…</p><div class="button-row"><button type="submit" class="primary save-bank" disabled>保存配置</button><button type="button" class="text-button clear-bank" disabled>清除配置</button></div><div class="feedback" role="status" aria-live="polite" hidden></div><button type="button" class="secondary retry-bank" hidden>重新读取设置</button></div>
+      <p class="field-help"><a href="#config-backup">备份与恢复</a></p>
     </form>
   </div>`;
   const form = root.querySelector<HTMLFormElement>('form')!;

@@ -6,8 +6,10 @@ export function mountStudyNotificationSettings(root: HTMLElement): () => void {
   const card = document.createElement('section');
   card.className = 'card';
   card.innerHTML = `<div class="section-heading"><h2>章节学习提醒</h2><p>等待人脸验证或任务需要手动处理时，发送系统通知。点击通知可返回课程页面。</p></div>
-    <button class="secondary" type="button" disabled>正在读取通知设置…</button>
-    <p role="status" aria-live="polite">工具箱内的状态提示始终显示，系统通知默认关闭。</p>`;
+    <div class="settings-form notification-controls">
+      <button class="secondary" type="button" disabled>正在读取通知设置…</button>
+      <p class="saved-status" role="status" aria-live="polite">工具箱内的状态提示始终显示，系统通知默认关闭。</p>
+    </div>`;
   root.append(card);
   const button = card.querySelector('button')!;
   const feedback = card.querySelector<HTMLElement>('[role="status"]')!;

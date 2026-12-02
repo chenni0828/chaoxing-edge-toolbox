@@ -11,7 +11,7 @@ import { createSceneToolsView } from '../page-tools/ui';
 const phaseLabels: Record<StudyPhase, string> = {
   disabled: '未启用', unsupported: '暂不支持', waiting: '等待页面', running: '学习中',
   confirming: '确认完成', paused: '已暂停', complete: '学习结束', error: '需要处理',
-  verification: '等待验证', recovering: '正在恢复', 'manual-play': '等待手动播放',
+  verification: '等待验证', recovering: '正在恢复', 'manual-play': '等待手动播放', 'video-quiz': '视频答题',
 };
 
 const taskLabels: Record<StudyTaskType, string> = {
@@ -41,7 +41,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       <p class="study-rate-warning" id="cx-study-rate-warning" role="status" aria-live="polite" aria-atomic="true" hidden></p>
       <p class="study-preference-feedback" role="status" aria-live="polite" hidden></p>
     </fieldset></details>
-    <div class="study-answer-source" hidden><label class="study-field" for="cx-study-answer-source"><span>测验答题来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label><p class="answer-config-status" role="status" aria-live="polite"></p><div class="study-actions"><button class="button" type="button" data-study-answer-settings="api">AI 设置</button><button class="button" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button" type="button" data-study-answer-settings="features">功能设置</button><button class="button" type="button" data-study-answer-recheck hidden>重新检查</button></div></div>
+    <div class="study-answer-source" hidden><label class="study-field" for="cx-study-answer-source"><span>答题来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label><p class="answer-config-status" role="status" aria-live="polite"></p><div class="study-actions"><button class="button" type="button" data-study-answer-settings="api">AI 设置</button><button class="button" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button" type="button" data-study-answer-settings="features">功能设置</button><button class="button" type="button" data-study-answer-recheck hidden>重新检查</button></div></div>
     <div class="study-progress">
       <p class="study-chapter"></p><p class="study-task"></p>
       <p class="study-message" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -56,7 +56,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       <p class="study-field-help" id="cx-study-chapter-answer-help">启动章节学习后按所选来源答题；保存成功后继续。暂时保存不代表已提交。</p>
       <div class="study-preference-grid">
         <label class="study-field" for="cx-study-start-mode"><span>学习起点</span><select id="cx-study-start-mode"><option value="first-unfinished">首个未完成任务点</option><option value="current-forward">从当前章节向后</option></select></label>
-        <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机作答</option><option value="ignore">忽略</option></select></label>
+        <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机作答</option><option value="answer">使用题库或 AI，未获答时随机</option><option value="ignore">忽略</option></select></label>
       </div>
       <p class="study-field-help" id="cx-study-quiz-help">视频内题目设置从下一个视频生效。</p>
       <div class="study-notifications"><label class="switch-label"><span>需要处理时通知我</span><input type="checkbox" role="switch" class="switch" data-study-notifications aria-label="需要处理时通知我" aria-describedby="cx-study-notification-help" disabled></label><button class="button" type="button" data-study-notification-settings>通知设置</button></div>
@@ -150,7 +150,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     mode.value = state.preferences.startMode;
     mode.disabled = preferencesDisabled || state.running;
     mode.title = state.running ? '暂停后可更改学习起点。' : '';
-    videoQuiz.value = state.preferences.videoQuiz;
+    videoQuiz.value = selectedPreferences.videoQuiz;
     videoQuiz.disabled = preferencesDisabled;
     rate.value = String(selectedPreferences.playbackRate);
     rate.disabled = preferencesDisabled;
@@ -169,7 +169,8 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     chapterAnswerFinish.value = selectedPreferences.chapterAnswerFinish ?? 'save';
     chapterAnswerFinish.disabled = preferencesDisabled || state.running || !chapterAnswer.checked;
     chapterAnswerFinish.title = state.running ? '暂停后可更改章节测验完成方式。' : '';
-    answerSources.hidden = quiz || !enabled || !chapterAnswer.checked || !answerState;
+    const answerVideoQuiz = selectedPreferences.videoQuiz === 'answer';
+    answerSources.hidden = quiz || !enabled || (!chapterAnswer.checked && !answerVideoQuiz) || !answerState;
     if (answerState && settings) {
       answerSource.value = answerState.source ?? '';
       answerSource.disabled = !enabled || saving || answerState.running || Boolean(answerState.sourceSaving);
@@ -178,8 +179,9 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       const ready = answerEnabled && Boolean(notice.first);
       if (ready && answerSources.parentElement !== moreContent) moreContent.append(answerSources);
       else if (!ready && answerSources.parentElement !== root) root.insertBefore(answerSources, studyProgress);
-      answerSourcesMessage.textContent = `章节测验：${answerEnabled ? notice.message : '批量答题功能已关闭，请在功能设置中开启。'}`
-        + (ready ? '' : '视频等任务可继续；遇到未完成测验时将暂停。');
+      answerSourcesMessage.textContent = (answerEnabled ? notice.message : '批量答题功能已关闭，请在功能设置中开启。')
+        + (!ready && answerVideoQuiz ? '视频内题目将随机作答。' : '')
+        + (!ready && chapterAnswer.checked ? '遇到未完成的章节测验时将暂停。' : '');
       answerSourcesMessage.dataset.kind = ready ? 'info' : 'warning';
       answerSourcesActions.hidden = ready;
       answerRecheck.hidden = !answerState.sourcesError;
@@ -246,7 +248,10 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       .catch(() => { localError = '章节学习开关保存失败，请重试。'; render(); });
   }, { signal });
   mode.addEventListener('change', () => { void savePreferences({ startMode: mode.value === 'current-forward' ? 'current-forward' : 'first-unfinished' }); }, { signal });
-  videoQuiz.addEventListener('change', () => { void savePreferences({ videoQuiz: videoQuiz.value === 'ignore' ? 'ignore' : 'random' }); }, { signal });
+  videoQuiz.addEventListener('change', () => {
+    const value = videoQuiz.value;
+    if (value === 'answer' || value === 'ignore' || value === 'random') void savePreferences({ videoQuiz: value });
+  }, { signal });
   rate.addEventListener('change', () => { void savePreferences({ playbackRate: Number(rate.value) }); }, { signal });
   muted.addEventListener('change', () => { void savePreferences({ muted: muted.checked }); }, { signal });
   autoResume.addEventListener('change', () => { void savePreferences({ autoResume: autoResume.checked }); }, { signal });

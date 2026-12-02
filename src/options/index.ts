@@ -62,6 +62,13 @@ function navigate(section: SettingsSection): void {
 
 function followHash(): void {
   const value = location.hash.slice(1);
+  if (value === 'config-backup') {
+    navigate('api');
+    const heading = document.getElementById(value);
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: 'start' });
+    return;
+  }
   navigate(sections.includes(value as SettingsSection) ? value as SettingsSection : 'features');
 }
 

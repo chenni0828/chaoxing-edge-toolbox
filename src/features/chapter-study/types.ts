@@ -1,7 +1,9 @@
+import type { ApplicableAnswer, PreparedQuestion } from '../question-answer/types';
+
 export const STUDY_RATES = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.5, 4, 6, 8, 16] as const;
 export const STUDY_SETTINGS_KEY = 'toolbox.chapter-study.v1';
 export type StudyStartMode = 'first-unfinished' | 'current-forward';
-export type StudyVideoQuiz = 'random' | 'ignore';
+export type StudyVideoQuiz = 'random' | 'ignore' | 'answer';
 export type StudyAnswerFinish = 'save' | 'submit' | 'stay';
 export interface StudyPreferences {
   version: 1; startMode: StudyStartMode; playbackRate: number; muted: boolean; videoQuiz: StudyVideoQuiz; autoResume: boolean;
@@ -18,7 +20,7 @@ export function normalizeStudyPreferences(value: unknown): StudyPreferences {
   if (input.startMode === 'current-forward') result.startMode = input.startMode;
   if (typeof input.playbackRate === 'number' && STUDY_RATES.some(rate => rate === input.playbackRate)) result.playbackRate = input.playbackRate;
   if (typeof input.muted === 'boolean') result.muted = input.muted;
-  if (input.videoQuiz === 'ignore') result.videoQuiz = 'ignore';
+  if (input.videoQuiz === 'ignore' || input.videoQuiz === 'answer') result.videoQuiz = input.videoQuiz;
   if (typeof input.autoResume === 'boolean') result.autoResume = input.autoResume;
   if (typeof input.chapterAnswer === 'boolean') result.chapterAnswer = input.chapterAnswer;
   if (input.chapterAnswerFinish === 'submit' || input.chapterAnswerFinish === 'stay') result.chapterAnswerFinish = input.chapterAnswerFinish;
@@ -32,14 +34,22 @@ export interface StudyFrameSnapshot {
 }
 export interface StudyTaskOutcome { status: 'acted' | 'skipped' | 'attention'; message: string; chapterIncomplete?: boolean }
 export interface ChapterTestOutcome extends StudyTaskOutcome { draftSaveUnconfirmed?: true }
-export interface StudyTaskProgress {
-  runId: string; taskKey: string; documentKey: string; sequence: number;
-  phase: 'verification' | 'recovering' | 'playing' | 'manual-play'; message: string;
-}
+interface StudyTaskIdentity { runId: string; taskKey: string; documentKey: string }
+export type StudyPlaybackPhase = 'verification' | 'recovering' | 'playing' | 'manual-play' | 'video-quiz';
+export type StudyQuizEvent = StudyTaskIdentity & { quizId: string; sequence: number } & (
+  | { phase: 'quiz-request'; prepared: PreparedQuestion }
+  | { phase: 'quiz-cancel' }
+);
+export type StudyTaskProgress = StudyQuizEvent | (StudyTaskIdentity & { sequence: number; phase: StudyPlaybackPhase; message: string });
+export type StudyQuizReply = StudyTaskIdentity & { action: 'quiz-reply'; quizId: string } & (
+  | { decision: 'answer'; answer: ApplicableAnswer }
+  | { decision: 'random' | 'cancel' }
+);
 export type StudyProgressReporter = (progress: StudyTaskProgress) => void;
 export interface StudyNotice { runId: string; eventId: string; kind: 'verification' | 'failure' | 'clear'; message: string }
 export interface StudyTarget extends StudyTask { frameId: number; documentId?: string; documentKey: string }
 export type StudyPageRequest =
+  | StudyQuizReply
   | { action: 'inspect' }
   | { action: 'configure'; preferences: StudyPreferences }
   | { action: 'run'; runId: string; taskKey: string; documentKey: string; preferences: StudyPreferences; verifiedJobId?: string; resumeOnly?: boolean }
@@ -48,7 +58,7 @@ export type StudyPageRequest =
   | { action: 'card'; cardIndex: number; runId?: string }
   | { action: 'refresh'; runId?: string };
 export interface StudyPageResult { ok: boolean; error?: string; snapshot?: StudyFrameSnapshot; outcome?: StudyTaskOutcome; cacheMiss?: boolean }
-export type StudyPhase = 'disabled' | 'unsupported' | 'waiting' | 'running' | 'verification' | 'recovering' | 'manual-play' | 'confirming' | 'paused' | 'complete' | 'error';
+export type StudyPhase = 'disabled' | 'unsupported' | 'waiting' | 'running' | 'verification' | 'recovering' | 'manual-play' | 'video-quiz' | 'confirming' | 'paused' | 'complete' | 'error';
 export interface StudyState {
   phase: StudyPhase; running: boolean; message: string; chapterTitle: string; taskType?: StudyTaskType;
   completed: number; skipped: string[]; preferences: StudyPreferences;
@@ -64,12 +74,14 @@ export interface StudyController {
   start(): void;
   stop(): void;
   settingsChanged(): void;
+  answerSettingsChanged(): void;
   updatePreferences(preferences: StudyPreferences): Promise<void>;
   dispose(): void;
 }
 export interface StudyRuntime {
   scan(signal: AbortSignal): Promise<{ targets: StudyTarget[]; cardReady: boolean; warnings: string[] }>;
   runTask(target: StudyTarget, runId: string, preferences: StudyPreferences, signal: AbortSignal, onProgress?: StudyProgressReporter): Promise<StudyTaskOutcome>;
+  replyVideoQuiz(target: StudyTarget, reply: StudyQuizReply, signal: AbortSignal): Promise<void>;
   notify?(notice: StudyNotice): Promise<void>;
   page(request: StudyPageRequest, signal?: AbortSignal): Promise<StudyPageResult>;
   cancel(runId: string): void;

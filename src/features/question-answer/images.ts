@@ -37,9 +37,11 @@ async function currentImage(win: Window, root: Element, address: string, signal:
   const elements = Array.from(root.querySelectorAll<HTMLImageElement>('img')).filter(image => imageAddress(image) === address);
   if (!elements.length) throw new Error('题目图片已变化，请重新扫描。');
   if (address.startsWith('data:')) return validateDataUrl(win, address);
-  // An already loaded image can be read without another authenticated request.
+  // currentSrc is the browser's resolved URL for the pixels on screen. A lazy-load
+  // attribute may already name the real image while the element still paints a placeholder.
   for (const image of elements) {
-    if (!image.complete || !image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 20_000_000) continue;
+    if (image.currentSrc !== address || !image.complete || !image.naturalWidth || !image.naturalHeight
+        || image.naturalWidth * image.naturalHeight > 20_000_000) continue;
     try {
       const canvas = win.document.createElement('canvas');
       canvas.width = image.naturalWidth;
@@ -58,7 +60,8 @@ async function currentImage(win: Window, root: Element, address: string, signal:
   try {
     response = await win.fetch(url.href, { signal, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'force-cache' });
   } catch { aborted(signal); throw new Error('无法读取题目图片，请确认图片已加载；未降级为纯文字答题。'); }
-  if (!response.ok || Number(response.headers.get('content-length') ?? '0') > MAX_IMAGE_BYTES) throw new Error('题目图片读取失败或超过大小上限。');
+  if (!response.ok) throw new Error(`图片服务器返回 HTTP ${response.status}。`);
+  if (Number(response.headers.get('content-length') ?? '0') > MAX_IMAGE_BYTES) throw new Error('题目图片超过大小上限。');
   // Enforce the cap while receiving; a missing/incorrect Content-Length is not trusted.
   const reader = response.body?.getReader();
   if (!reader) throw new Error('题目图片响应为空。');
@@ -86,12 +89,18 @@ export async function prepareQuestionImages(win: Window, root: Element, question
   if (question.images.length > 16 || new Set(question.images).size !== question.images.length) throw new Error('题目图片数量或编号无效。');
   const images: string[] = [];
   let total = 0;
-  for (const address of question.images) {
-    const image = await currentImage(win, root, address, signal);
-    aborted(signal);
-    total += image.length;
-    if (total > MAX_TOTAL_CHARACTERS) throw new Error('本题图片总量超过上限，未发送该题。');
-    images.push(image);
+  for (const [index, address] of question.images.entries()) {
+    try {
+      const image = await currentImage(win, root, address, signal);
+      aborted(signal);
+      total += image.length;
+      if (total > MAX_TOTAL_CHARACTERS) throw new Error('本题图片总量超过上限。');
+      images.push(image);
+    } catch (error) {
+      if (signal.aborted && signal.reason?.name !== 'TimeoutError') aborted(signal);
+      const reason = signal.aborted ? '读取超时，请稍后重试。' : error instanceof Error ? error.message : '请检查原图是否可读取。';
+      throw new Error(`第 ${question.number} 题的图片 ${index + 1} 读取失败。${reason}`, { cause: error });
+    }
   }
   aborted(signal);
   return { question, images, suggestionTitle: question.stem, suggestionOptions: questionOptionsText(question) };

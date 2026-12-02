@@ -2,7 +2,7 @@ import { requestExtension } from '../../core/extension-rpc';
 import { bridgeMessage, type BridgeMessage, type PageBridge } from '../../shared/bridge';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import { isStudyId, isStudyPageRequest, isStudyPageResult, isStudyPreferences, isStudyProgress, progressMatches, STUDY_CANCEL, STUDY_PORT, STUDY_WAKE } from './protocol';
-import type { StudyPageRequest, StudyPageResult, StudyRuntime, StudySession, StudyTaskProgress, StudyProgressReporter } from './types';
+import type { StudyPageRequest, StudyPageResult, StudyRuntime, StudySession, StudyTaskProgress, StudyProgressReporter, StudyQuizEvent } from './types';
 
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; clean(): void; progress?: StudyProgressReporter }
 interface HubPending extends Pending { message: Record<string, unknown>; armTimeout(): void; pauseTimeout(): void }
@@ -22,7 +22,7 @@ export function createStudyFrameClient(bridge: PageBridge, getSettings: () => Se
   const activeRuns = new Set<string>();
   const cancelledRuns = new Set<string>();
   // These promises belong to this document. A broker restart must reattach instead of replaying media initialization.
-  const mainRuns = new Map<string, { runId: string; done: boolean; promise: Promise<StudyPageResult>; progress?: StudyTaskProgress; hubIds: Set<string> }>();
+  const mainRuns = new Map<string, { runId: string; done: boolean; promise: Promise<StudyPageResult>; progress?: StudyTaskProgress; quiz?: StudyQuizEvent; hubIds: Set<string> }>();
   const enabled = () => { const settings = getSettings(); return !disposed && !suspended && Boolean(settings && isFeatureEnabled(settings, 'chapter-study')); };
 
   function mainRequest(request: StudyPageRequest, signal?: AbortSignal, progress?: StudyProgressReporter): Promise<StudyPageResult> {
@@ -137,8 +137,12 @@ export function createStudyFrameClient(bridge: PageBridge, getSettings: () => Se
             let cached = mainRuns.get(key);
             if (cached) {
               cached.hubIds.add(value.id);
-              if (!cached.done && cached.progress) {
-                try { connection.postMessage({ kind: 'page-progress', id: value.id, progress: cached.progress }); }
+              if (!cached.done) {
+                try {
+                  for (const progress of [cached.progress, cached.quiz]) {
+                    if (progress) connection.postMessage({ kind: 'page-progress', id: value.id, progress });
+                  }
+                }
                 catch { lostConnection(connection); }
               }
               promise = cached.promise;
@@ -150,14 +154,21 @@ export function createStudyFrameClient(bridge: PageBridge, getSettings: () => Se
               const entry = cached;
               mainRuns.set(key, entry);
               entry.promise = mainRequest(request, undefined, progress => {
-                if (entry.done || cancelledRuns.has(request.runId) || !enabled() || (entry.progress?.sequence ?? 0) >= progress.sequence) return;
-                entry.progress = progress;
+                if (entry.done || cancelledRuns.has(request.runId) || !enabled()) return;
+                if (progress.phase === 'quiz-request' || progress.phase === 'quiz-cancel') {
+                  if ((entry.quiz?.sequence ?? 0) >= progress.sequence) return;
+                  entry.quiz = progress;
+                } else {
+                  if ((entry.progress?.sequence ?? 0) >= progress.sequence) return;
+                  entry.progress = progress;
+                }
                 for (const id of entry.hubIds) {
                   try { port?.postMessage({ kind: 'page-progress', id, progress }); } catch { /* Replayed on reconnection. */ }
                 }
               }).catch(error => ({ ok: false, error: error instanceof Error ? error.message.slice(0, 500) : '任务执行失败。' }));
               void entry.promise.then(() => {
                 entry.done = true;
+                entry.quiz = undefined;
                 if (![...mainRuns.values()].some(item => item.runId === request.runId && !item.done)) activeRuns.delete(request.runId);
                 if (mainRuns.size > 200) for (const [oldKey, old] of mainRuns) {
                   if (old.done && oldKey !== key) mainRuns.delete(oldKey);
@@ -240,6 +251,9 @@ export function createStudyFrameClient(bridge: PageBridge, getSettings: () => Se
         || document.querySelector('.posCatalog_active')?.id.replace(/^cur/, ''),
       request: { action: 'run', runId, taskKey: target.key, documentKey: target.documentKey, preferences },
     }, signal, progress),
+    replyVideoQuiz: (target, request, signal) => hubRequest('quiz-reply', {
+      frameId: target.frameId, documentId: target.documentId, request,
+    }, signal),
     notify: notice => requestExtension('toolbox:study:notice', { notice }),
     async page(request, signal) {
       const result = await mainRequest(request, signal);
