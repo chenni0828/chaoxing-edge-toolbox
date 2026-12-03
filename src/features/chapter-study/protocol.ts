@@ -1,4 +1,4 @@
-import { STUDY_RATES, type StudyPageRequest, type StudyPageResult, type StudyPreferences, type StudySession, type StudyTaskProgress, type StudyNotice } from './types';
+import { STUDY_RATES, type StudyCardIdentity, type StudyPageRequest, type StudyPageResult, type StudyPreferences, type StudySession, type StudyTaskProgress, type StudyNotice } from './types';
 import { isPreparedQuestion } from '../question-answer/protocol';
 import type { PreparedQuestion } from '../question-answer/types';
 
@@ -9,6 +9,12 @@ const taskTypes = new Set(['video', 'courseware', 'audio-ppt', 'book', 'hyperlin
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const short = (value: unknown, max = 500): value is string => typeof value === 'string' && value.length <= max;
 export const isStudyId = (value: unknown): value is string => typeof value === 'string' && /^[\w:-]{1,200}$/.test(value);
+const isChapterId = (value: unknown): value is string => typeof value === 'string' && /^\d{1,30}$/.test(value);
+const isCardIndex = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value < 1000;
+const isJobList = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 1000
+  && value.every(jobId => short(jobId, 100) && Boolean(jobId));
+export const isStudyCardIdentity = (value: unknown): value is StudyCardIdentity =>
+  record(value) && isChapterId(value.chapterId) && isCardIndex(value.cardIndex);
 export function isStudyQuizQuestion(value: unknown): value is PreparedQuestion {
   if (!isPreparedQuestion(value)) return false;
   const q = value.question;
@@ -24,7 +30,7 @@ export function isStudyProgress(value: unknown): value is StudyTaskProgress {
   if (value.phase === 'quiz-request' || value.phase === 'quiz-cancel') {
     return isStudyId(value.quizId) && (value.phase === 'quiz-cancel' || isStudyQuizQuestion(value.prepared));
   }
-  return typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'manual-play', 'video-quiz'].includes(value.phase) && short(value.message);
+  return typeof value.phase === 'string' && ['verification', 'recovering', 'playing', 'manual-play', 'video-quiz', 'confirming'].includes(value.phase) && short(value.message);
 }
 export function progressMatches(progress: StudyTaskProgress, request: StudyPageRequest): boolean {
   return request.action === 'run' && progress.runId === request.runId
@@ -60,8 +66,8 @@ export function isStudyPageRequest(value: unknown): value is StudyPageRequest {
       && (value.verifiedJobId === undefined || short(value.verifiedJobId, 100))
       && (value.resumeOnly === undefined || typeof value.resumeOnly === 'boolean');
     case 'cancel': return isStudyId(value.runId);
-    case 'navigate': return typeof value.chapterId === 'string' && /^\d{1,30}$/.test(value.chapterId);
-    case 'card': return Number.isSafeInteger(value.cardIndex) && (value.cardIndex as number) >= 0 && (value.cardIndex as number) < 1000;
+    case 'navigate': return isChapterId(value.chapterId);
+    case 'card': return isCardIndex(value.cardIndex);
     default: return false;
   }
 }
@@ -77,9 +83,11 @@ export function isStudyPageResult(value: unknown): value is StudyPageResult {
     const snapshot = value.snapshot;
     if (!record(snapshot) || !isStudyId(snapshot.documentKey) || typeof snapshot.cardReady !== 'boolean'
         || (snapshot.warning !== undefined && !short(snapshot.warning)) || !Array.isArray(snapshot.tasks) || snapshot.tasks.length > 300) return false;
-    if (snapshot.chapterId !== undefined && (typeof snapshot.chapterId !== 'string' || !/^\d{1,30}$/.test(snapshot.chapterId))) return false;
-    if (snapshot.attachmentJobIds !== undefined && (!Array.isArray(snapshot.attachmentJobIds) || snapshot.attachmentJobIds.length > 1000
-        || !snapshot.attachmentJobIds.every(jobId => short(jobId, 100)))) return false;
+    if (snapshot.chapterId !== undefined && !isChapterId(snapshot.chapterId)) return false;
+    if (snapshot.cardIndex !== undefined && !isStudyCardIdentity(snapshot)) return false;
+    if (snapshot.attachmentInventoryReady !== undefined && typeof snapshot.attachmentInventoryReady !== 'boolean') return false;
+    if (snapshot.attachmentJobIds !== undefined && !isJobList(snapshot.attachmentJobIds)) return false;
+    if (snapshot.finishedJobIds !== undefined && !isJobList(snapshot.finishedJobIds)) return false;
     if (!snapshot.tasks.every(task => record(task) && short(task.key, 300) && typeof task.type === 'string' && taskTypes.has(task.type)
         && short(task.title, 300) && short(task.jobId, 100) && typeof task.isTaskPoint === 'boolean')) return false;
   }

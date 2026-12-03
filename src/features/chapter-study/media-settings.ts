@@ -67,7 +67,7 @@ export class StudyMediaSettings {
 
   describeRate(): string {
     const actual = this.media.playbackRate;
-    if (this.fallback !== undefined) return `实际 ${actual} 倍速，设定 ${this.selected} 倍，已降档至 ${this.fallback} 倍`;
+    if (this.fallback !== undefined && !sameRate(this.fallback, this.selected)) return `实际 ${actual} 倍速，设定 ${this.selected} 倍，已降档至 ${this.fallback} 倍`;
     return sameRate(actual, this.selected) ? `${actual} 倍速` : `实际 ${actual} 倍速，设定 ${this.selected} 倍`;
   }
 
@@ -91,13 +91,13 @@ export class StudyMediaSettings {
   }
 
   /** The fallback is local to this video and survives unrelated preference updates. */
-  lowerRate(): number | undefined {
+  recoveryRate(retryAtOne: boolean): number | undefined {
     this.observeRate();
     // A failed source reload can reset playbackRate to 1 before the lower rate was tried.
     const failed = this.fallback ?? (this.followPlayer ? this.media.playbackRate : this.selected);
     this.pending = undefined;
     this.followPlayer = false;
-    if (failed <= 1) return undefined;
+    if (failed <= 1 && !retryAtOne) return undefined;
     this.fallback = failed > 2 ? 2 : 1;
     return this.fallback;
   }

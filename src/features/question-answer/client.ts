@@ -178,17 +178,21 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   };
 }
 
+function generationQuestion(prepared: PreparedQuestion): PreparedQuestion {
+  // Rich copy text is a view-only projection, not part of the provider protocol.
+  const question = { ...prepared.question };
+  delete question.markdown;
+  return { ...prepared, question };
+}
+
 export function generateQuestionAnswer(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void, onStatus: (text: string) => void = () => {}): Promise<AnswerResult> {
-  return generationPortRequest('generate', {
-    // Rich copy text is a view-only projection, not part of the provider protocol.
-    // Delete the key even when undefined; do not rely on transport serialization.
-    prepared: { ...prepared, question: (() => {
-      const question = { ...prepared.question };
-      delete question.markdown;
-      return question;
-    })() },
-    source,
-  }, signal, onProgress, onStatus).then(result => result as AnswerResult);
+  return generationPortRequest('generate', { prepared: generationQuestion(prepared), source }, signal, onProgress, onStatus)
+    .then(result => result as AnswerResult);
+}
+
+export function generateVideoQuizAnswer(prepared: PreparedQuestion, signal: AbortSignal, onStatus: (text: string) => void): Promise<AnswerResult> {
+  return generationPortRequest('generate-video-quiz', { prepared: generationQuestion(prepared) }, signal, () => {}, onStatus)
+    .then(result => result as AnswerResult);
 }
 
 export async function reviewQuestionAnswers(
@@ -203,7 +207,7 @@ export async function reviewQuestionAnswers(
 }
 
 function generationPortRequest(
-  type: 'generate' | 'review',
+  type: 'generate' | 'generate-video-quiz' | 'review',
   payload: Record<string, unknown>,
   signal: AbortSignal,
   onProgress: (text: string) => void,

@@ -5,7 +5,9 @@ import {
   type ChapterTestOutcome, type StudyController, type StudyPreferences, type StudyRuntime, type StudySession, type StudyState, type StudyTarget, type StudyNotice,
 } from './types';
 
-export interface ChapterTestHandlerContext { runId: string; signal: AbortSignal; preferences: StudyPreferences; startedByUser: boolean }
+export interface ChapterTestHandlerContext {
+  runId: string; signal: AbortSignal; preferences: StudyPreferences; startedByUser: boolean; discoveryDeadline: number;
+}
 export type ChapterTestHandler = (target: StudyTarget, context: ChapterTestHandlerContext) => Promise<ChapterTestOutcome>;
 export interface StudyDependencies {
   document: Document;
@@ -25,8 +27,13 @@ interface Worker {
 
 class Attention extends Error {}
 
-function targetIdentity(target: StudyTarget): string {
-  return `${target.frameId}:${target.documentId ?? ''}:${target.documentKey}:${target.key}`;
+const cardDiscoveryTimeout = 30_000;
+const directoryRefreshWait = 15_000;
+
+interface CardWork {
+  processed: Set<string>;
+  processedJobs: Set<string>;
+  incomplete: boolean;
 }
 
 function interrupted(): Error { return new DOMException('章节学习已取消。', 'AbortError'); }
@@ -175,118 +182,142 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (session && !session.skipped.includes(bounded)) session.skipped.push(bounded);
   }
 
-  async function runCard(current: Worker, title: string): Promise<boolean> {
+  async function runCard(current: Worker, title: string, work: CardWork): Promise<void> {
     const signal = current.abort.signal;
-    const done = new Set<string>();
-    const savedQuizzes = new Set<string>();
-    let deadline = Date.now() + 15000;
-    let emptyReady = 0;
-    let skippedQuiz = false;
+    let deadline = Date.now() + cardDiscoveryTimeout;
+    let waitingMessage: string | undefined;
+    const replacedQuizDocuments = new Map<string, string>();
+    const markProcessed = (target: StudyTarget) => {
+      work.processed.add(target.key);
+      if (target.jobId) work.processedJobs.add(target.jobId);
+      replacedQuizDocuments.delete(target.key);
+      deadline = Date.now() + cardDiscoveryTimeout;
+      waitingMessage = undefined;
+    };
     while (true) {
       current.stage = 'scan';
       assertCurrent(current);
       const scan = await runtime.scan(signal);
-      assertCurrent(current);
-      const playerWarning = scan.warnings.find(message => /倍速|播放器/.test(message));
-      const targets = scan.targets.filter(target => !done.has(targetIdentity(target))
-        && !(target.type === 'chapter-test' && savedQuizzes.has(target.key)));
-      if (!targets.length) {
-        if (scan.cardReady) {
-          emptyReady += 1;
-          if (emptyReady >= 2) return skippedQuiz;
-        } else if (Date.now() >= deadline) {
-          throw new Attention(scan.warnings[0] || '无法读取当前卡片内容，请确认页面已加载且可以访问。');
+      const page = assertCurrent(current);
+      const chapter = page.chapters.find(value => value.id === current.chapterId);
+      if (chapter?.completed) return;
+      const target = scan.cardReady ? scan.targets.find(value => (value.isTaskPoint || value.type === 'chapter-test')
+        && !work.processed.has(value.key) && replacedQuizDocuments.get(value.key) !== value.documentKey) : undefined;
+      if (!target) {
+        const outstanding = scan.unmatchedJobIds.filter(id => !work.processedJobs.has(id));
+        const missingInventory = scan.pendingJobIds === undefined && page.cards.length === 1
+          && (chapter?.unfinishedCount ?? 0) > work.processed.size;
+        if (scan.cardReady && !outstanding.length && !missingInventory && !replacedQuizDocuments.size) return;
+        const message = replacedQuizDocuments.size ? '等待章节测验的新页面加载。'
+          : outstanding.length ? `等待当前卡片的 ${outstanding.length} 个任务点加载。` : '等待当前卡片的课程内容和任务点清单加载。';
+        if (Date.now() >= deadline) {
+          const failure = replacedQuizDocuments.size ? '章节测验的新页面尚未加载完成。'
+            : outstanding.length ? `当前卡片仍有 ${outstanding.length} 个任务点未就绪。` : '当前卡片的内容或待完成任务点尚未加载。';
+          throw new Attention(scan.warnings.length ? `${failure} ${scan.warnings.join(' ')}` : failure);
         }
-        await delay(250, signal);
+        if (waitingMessage !== message) {
+          emit({ phase: 'waiting', running: true, message, taskType: undefined });
+          waitingMessage = message;
+        }
+        await delay(Math.min(250, Math.max(0, deadline - Date.now())), signal);
         continue;
       }
-      emptyReady = 0;
-      deadline = Date.now() + 15000;
-      for (const target of targets) {
+
+      const playerWarning = scan.warnings.find(message => /倍速|播放器/.test(message));
+      current.stage = 'task';
+      if (target.type === 'chapter-test') {
+        emit({ phase: 'running', running: true, message: '正在等待章节测验题目就绪。', taskType: target.type });
+        const outcome = await handleChapterTest(target, { runId: current.runId, signal, preferences: { ...preferences },
+          startedByUser: session?.startedByUser === true, discoveryDeadline: deadline });
         assertCurrent(current);
-        if (target.type === 'chapter-test') {
-          current.stage = 'task';
-          emit({ phase: 'running', running: true, message: '正在检查章节测验处理方式。', taskType: target.type });
-          const outcome = await handleChapterTest(target, { runId: current.runId, signal, preferences: { ...preferences }, startedByUser: session?.startedByUser === true });
-          assertCurrent(current);
-          deadline = Date.now() + 15000;
-          // Saving can reload the quiz frame without changing the underlying task.
-          if (outcome.draftSaveUnconfirmed) throw new Attention(outcome.message);
-          if (outcome.status === 'acted' && outcome.chapterIncomplete) {
-            savedQuizzes.add(target.key);
-            skippedQuiz = true;
-            recordSkip(`${title}：${target.title || '章节测验'}（已保存、待提交）`);
-            emit({ message: outcome.message, taskType: target.type });
-            current.stage = 'scan';
-            break;
-          }
-          const live = await runtime.scan(signal);
-          assertCurrent(current);
-          if (!live.targets.some(value => targetIdentity(value) === targetIdentity(target))) { current.stage = 'scan'; break; }
-          if (outcome.status === 'attention') throw new Attention(outcome.message || '当前章节测验需要手动处理。');
-          if (outcome.status === 'skipped') {
-            skippedQuiz = true;
-            recordSkip(`${title}：${target.title || '章节测验'}（需手动完成）`);
-            emit({ message: '已记录章节测验，继续处理其他学习内容。', taskType: target.type });
-          }
-          done.add(targetIdentity(target));
-          current.stage = 'scan';
+        if (outcome.frameChangedBeforeAnswer && Date.now() < deadline) {
+          replacedQuizDocuments.set(target.key, target.documentKey);
           continue;
         }
-        if (!target.isTaskPoint) { done.add(targetIdentity(target)); continue; }
-        current.stage = 'task';
-        emit({ phase: 'running', running: true,
-          message: `正在学习：${target.title || title}${playerWarning ? `；${playerWarning}` : ''}`, taskType: target.type });
-        let progressSequence = 0;
-        let waitingForVerification = false;
-        const taskPreferences = { ...preferences };
-        const quiz = target.type === 'video' ? createVideoQuizSession(signal, resolveVideoQuiz, () => {
-          try { assertCurrent(current); return taskPreferences.videoQuiz === 'answer'; } catch { return false; }
-        }, command => runtime.replyVideoQuiz(target, command, signal), message => {
-          emit({ phase: 'video-quiz', running: true, message });
-        }) : undefined;
-        videoQuiz = quiz;
-        const outcome = await runtime.runTask(target, current.runId, taskPreferences, signal, progress => {
-          if (progress.runId !== current.runId || progress.taskKey !== target.key || progress.documentKey !== target.documentKey) return;
-          try { assertCurrent(current); } catch { return; }
-          if (progress.phase === 'quiz-request' || progress.phase === 'quiz-cancel') { quiz?.receive(progress); return; }
-          if (progress.sequence <= progressSequence) return;
-          progressSequence = progress.sequence;
-          emit({ phase: progress.phase === 'playing' ? 'running' : progress.phase, running: true, message: progress.message });
-          if (progress.phase === 'verification') {
-            waitingForVerification = true;
-            notice(current.runId, 'verification', `${target.documentKey}:${target.key}:${progress.sequence}`, progress.message);
-          } else if (waitingForVerification) {
-            waitingForVerification = false;
-            notice(current.runId, 'clear');
-          }
-        }).finally(() => {
-          quiz?.dispose();
-          if (videoQuiz === quiz) videoQuiz = undefined;
-        });
-        assertCurrent(current);
-        if (waitingForVerification) notice(current.runId, 'clear');
-        deadline = Date.now() + 15000;
-        // A response from a replaced frame/document cannot complete its replacement.
+        if (outcome.status === 'attention') throw new Attention(outcome.message || '当前章节测验需要手动处理。');
+        if (outcome.chapterIncomplete || outcome.status === 'skipped') {
+          work.incomplete = true;
+          recordSkip(`${title}：${target.title || '章节测验'}（${outcome.chapterIncomplete ? '已保存、待提交' : '需手动完成'}）`);
+          emit({ message: outcome.message, taskType: target.type });
+        }
+        markProcessed(target);
+        continue;
+      }
+      emit({ phase: 'running', running: true,
+        message: `正在学习：${target.title || title}${playerWarning ? `；${playerWarning}` : ''}`, taskType: target.type });
+      let progressSequence = 0;
+      let waitingForVerification = false;
+      const taskPreferences = { ...preferences };
+      const quiz = target.type === 'video' ? createVideoQuizSession(signal, resolveVideoQuiz, () => {
+        try { assertCurrent(current); return taskPreferences.videoQuiz === 'answer'; } catch { return false; }
+      }, command => runtime.replyVideoQuiz(target, command, signal), message => {
+        emit({ phase: 'video-quiz', running: true, message });
+      }) : undefined;
+      videoQuiz = quiz;
+      const outcome = await runtime.runTask(target, current.runId, taskPreferences, signal, progress => {
+        if (progress.runId !== current.runId || progress.taskKey !== target.key || progress.documentKey !== target.documentKey) return;
+        try { assertCurrent(current); } catch { return; }
+        if (progress.phase === 'quiz-request' || progress.phase === 'quiz-cancel') { quiz?.receive(progress); return; }
+        if (progress.sequence <= progressSequence) return;
+        progressSequence = progress.sequence;
+        emit({ phase: progress.phase === 'playing' ? 'running' : progress.phase, running: true, message: progress.message });
+        if (progress.phase === 'verification') {
+          waitingForVerification = true;
+          notice(current.runId, 'verification', `${target.documentKey}:${target.key}:${progress.sequence}`, progress.message);
+        } else if (waitingForVerification) {
+          waitingForVerification = false;
+          notice(current.runId, 'clear');
+        }
+      }).finally(() => {
+        quiz?.dispose();
+        if (videoQuiz === quiz) videoQuiz = undefined;
+      });
+      assertCurrent(current);
+      if (waitingForVerification) notice(current.runId, 'clear');
+      if (outcome.status !== 'acted') {
+        // A new document can retry this task, while an absent frame cannot confirm it.
         const live = await runtime.scan(signal);
         assertCurrent(current);
-        if (!live.targets.some(value => targetIdentity(value) === targetIdentity(target))) {
-          current.stage = 'scan';
-          break;
-        }
-        if (outcome.status === 'attention') throw new Attention(outcome.message || '当前任务需要手动处理。');
-        if (outcome.status === 'skipped') throw new Attention(outcome.message || '当前任务未执行，请手动处理后继续。');
-        if (outcome.chapterIncomplete) {
-          // The reference script skips a failed video and moves on; record it so
-          // the chapter is not reported as complete and no green-check wait starts.
-          skippedQuiz = true;
-          recordSkip(`${title}：${target.title || '音视频'}（${outcome.message}）`);
-          emit({ message: outcome.message });
-          notice(current.runId, 'failure', `${target.documentKey}:${target.key}:failed`, outcome.message);
-        }
-        done.add(targetIdentity(target));
-        current.stage = 'scan';
+        if (live.targets.some(value => value.key === target.key && value.documentKey !== target.documentKey)) continue;
+        throw new Attention(outcome.message || '当前任务需要手动处理。');
       }
+      if (outcome.chapterIncomplete) {
+        work.incomplete = true;
+        recordSkip(`${title}：${target.title || '音视频'}（${outcome.message}）`);
+        emit({ message: outcome.message });
+        notice(current.runId, 'failure', `${target.documentKey}:${target.key}:failed`, outcome.message);
+      }
+      markProcessed(target);
+    }
+  }
+
+  function currentChapter(current: Worker) {
+    return assertCurrent(current, false).chapters.find(value => value.id === current.chapterId);
+  }
+
+  async function refreshDirectory(current: Worker, incomplete: boolean): Promise<{ updated: boolean; error?: string }> {
+    current.stage = 'confirming';
+    const before = currentChapter(current);
+    if (before?.completed) return { updated: true };
+    emit({ phase: 'confirming', running: true, message: '等待平台目录绿勾确认章节完成。', taskType: undefined });
+    const rowBefore = doc.getElementById(`cur${current.chapterId}`);
+    const deadline = Date.now() + directoryRefreshWait;
+    let error: string | undefined;
+    try {
+      const refreshed = await runtime.page({ action: 'refresh', runId: current.runId }, current.abort.signal);
+      if (!refreshed.ok) error = refreshed.error || '无法请求平台刷新目录。';
+    } catch (reason) {
+      assertCurrent(current, false);
+      error = reason instanceof Error ? reason.message : '无法请求平台刷新目录。';
+    }
+    let updated = false;
+    while (true) {
+      const chapter = currentChapter(current);
+      const row = doc.getElementById(`cur${current.chapterId}`);
+      updated ||= Boolean(chapter && row && (row !== rowBefore || chapter.unfinishedCount !== before?.unfinishedCount));
+      if (chapter?.completed) return { updated: true };
+      if (incomplete || Date.now() >= deadline) return { updated, error };
+      await delay(Math.min(200, Math.max(0, deadline - Date.now())), current.abort.signal);
     }
   }
 
@@ -298,26 +329,39 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     emit({ chapterTitle: page.chapterTitle, phase: 'waiting', running: true, message: '正在读取章节卡片。', taskType: undefined });
     if (chapter?.completed) return;
     if (page.cardCount !== page.cards.length) throw new Attention('章节卡片目录尚未完整加载，请等待或刷新页面后继续。');
-    let skippedQuiz = false;
-    for (const card of page.cards) {
-      await selectCard(current, card.index);
-      skippedQuiz = await runCard(current, page.chapterTitle) || skippedQuiz;
+    const cards = page.cards.map(card => ({
+      index: card.index,
+      work: { processed: new Set<string>(), processedJobs: new Set<string>(), incomplete: false },
+    }));
+    async function runCards(): Promise<void> {
+      for (const card of cards) {
+        if (currentChapter(current)?.completed) return;
+        await selectCard(current, card.index);
+        await runCard(current, page.chapterTitle, card.work);
+      }
     }
-    current.stage = 'confirming';
-    emit({ phase: 'confirming', running: true, message: '等待平台目录绿勾确认章节完成。', taskType: undefined });
-    const refreshed = await runtime.page({ action: 'refresh', runId: current.runId }, current.abort.signal);
-    assertCurrent(current, false);
-    if (!refreshed.ok) throw new Attention(refreshed.error || '无法刷新平台目录，请手动刷新后继续。');
-    const completed = () => assertCurrent(current, false).chapters.find(value => value.id === current.chapterId)?.completed === true;
-    if (!completed() && !skippedQuiz) {
-      const deadline = Date.now() + 30000;
-      while (!completed() && Date.now() < deadline) await delay(200, current.abort.signal);
-      if (!completed()) throw new Attention('等待 30 秒后目录仍未出现绿勾，已暂停。请检查未完成任务后继续。');
+    const incomplete = () => cards.some(card => card.work.incomplete);
+    await runCards();
+    const first = await refreshDirectory(current, incomplete());
+    if (!currentChapter(current)?.completed && !incomplete()) {
+      emit({ phase: 'waiting', running: true, message: '正在复核当前章节是否还有待处理的任务点。', taskType: undefined });
+      await runCards();
+      const second = await refreshDirectory(current, incomplete());
+      const verified = currentChapter(current);
+      if (!verified?.completed && !incomplete()) {
+        if (!first.updated && !second.updated) {
+          throw new Attention(second.error || first.error || '平台目录刷新尚未确认，请检查网络后继续学习。');
+        }
+        if (verified?.unfinishedCount) {
+          throw new Attention(`平台目录仍显示本章节有 ${verified.unfinishedCount} 个待完成任务点，请检查原页面后继续。`);
+        }
+        throw new Attention('平台已刷新目录，仍未确认本章节完成，请检查原页面后继续。');
+      }
     }
     if (!session) throw interrupted();
     if (!session.visited.includes(current.chapterId)) {
       session.visited.push(current.chapterId);
-      if (completed()) session.completed += 1;
+      if (currentChapter(current)?.completed) session.completed += 1;
     }
     await persist();
   }

@@ -28,14 +28,15 @@ export function normalizeStudyPreferences(value: unknown): StudyPreferences {
 }
 export type StudyTaskType = 'video' | 'courseware' | 'audio-ppt' | 'book' | 'hyperlink' | 'chapter-test';
 export interface StudyTask { key: string; type: StudyTaskType; title: string; jobId: string; isTaskPoint: boolean }
+export interface StudyCardIdentity { chapterId: string; cardIndex: number }
 export interface StudyFrameSnapshot {
   documentKey: string; tasks: StudyTask[]; cardReady: boolean; warning?: string;
-  chapterId?: string; attachmentJobIds?: string[];
+  chapterId?: string; cardIndex?: number; attachmentInventoryReady?: boolean; attachmentJobIds?: string[]; finishedJobIds?: string[];
 }
 export interface StudyTaskOutcome { status: 'acted' | 'skipped' | 'attention'; message: string; chapterIncomplete?: boolean }
-export interface ChapterTestOutcome extends StudyTaskOutcome { draftSaveUnconfirmed?: true }
+export interface ChapterTestOutcome extends StudyTaskOutcome { draftSaveUnconfirmed?: true; frameChangedBeforeAnswer?: true }
 interface StudyTaskIdentity { runId: string; taskKey: string; documentKey: string }
-export type StudyPlaybackPhase = 'verification' | 'recovering' | 'playing' | 'manual-play' | 'video-quiz';
+export type StudyPlaybackPhase = 'verification' | 'recovering' | 'playing' | 'manual-play' | 'video-quiz' | 'confirming';
 export type StudyQuizEvent = StudyTaskIdentity & { quizId: string; sequence: number } & (
   | { phase: 'quiz-request'; prepared: PreparedQuestion }
   | { phase: 'quiz-cancel' }
@@ -48,6 +49,10 @@ export type StudyQuizReply = StudyTaskIdentity & { action: 'quiz-reply'; quizId:
 export type StudyProgressReporter = (progress: StudyTaskProgress) => void;
 export interface StudyNotice { runId: string; eventId: string; kind: 'verification' | 'failure' | 'clear'; message: string }
 export interface StudyTarget extends StudyTask { frameId: number; documentId?: string; documentKey: string }
+export interface StudyScanResult {
+  targets: StudyTarget[]; cardReady: boolean; warnings: string[];
+  pendingJobIds?: string[]; unmatchedJobIds: string[];
+}
 export type StudyPageRequest =
   | StudyQuizReply
   | { action: 'inspect' }
@@ -79,7 +84,7 @@ export interface StudyController {
   dispose(): void;
 }
 export interface StudyRuntime {
-  scan(signal: AbortSignal): Promise<{ targets: StudyTarget[]; cardReady: boolean; warnings: string[] }>;
+  scan(signal: AbortSignal): Promise<StudyScanResult>;
   runTask(target: StudyTarget, runId: string, preferences: StudyPreferences, signal: AbortSignal, onProgress?: StudyProgressReporter): Promise<StudyTaskOutcome>;
   replyVideoQuiz(target: StudyTarget, reply: StudyQuizReply, signal: AbortSignal): Promise<void>;
   notify?(notice: StudyNotice): Promise<void>;

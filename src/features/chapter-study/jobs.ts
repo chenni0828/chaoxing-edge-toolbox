@@ -2,7 +2,7 @@
  * 章节详情页的任务动作：媒体播放、PDF 滚动、课件翻页、书籍与链接阅读。
  * 只依赖平台公开的 DOM 结构与播放器接口，无法继续时保留人工处理。
  */
-import type { DiscoveredStudyTask, StudyPageWindow } from './discovery';
+import { isStudyTaskPassed, type DiscoveredStudyTask, type StudyPageWindow } from './discovery';
 import { StudyMediaSettings } from './media-settings';
 import { findPdfReaderFrame, isPdfCoursewareWindow, scrollPdfReaderToBottom } from './pdf-reader';
 import { StudyTaskScope } from './task-scope';
@@ -59,6 +59,8 @@ function hasNewFaceRecognition(win: Window): boolean {
     .some(isVisible);
 }
 
+const mediaNetworkErrors = ['网络错误导致视频下载中途失败', '网络的问题无法加载'];
+
 /** 忽略播放器保留在隐藏弹窗里的旧错误文案。 */
 function mediaLoadError(doc: Document): string {
   for (const dialog of doc.querySelectorAll<HTMLElement>('.vjs-modal-dialog-content')) {
@@ -68,8 +70,9 @@ function mediaLoadError(doc: Document): string {
       if (element.style.display === 'none' || element.style.visibility === 'hidden') hidden = true;
     }
     const text = dialog.textContent ?? '';
-    if (!hidden && ['视频文件损坏', '网络错误导致视频下载中途失败', '视频因格式不支持', '网络的问题无法加载', '视频运行失败']
-      .some(message => text.includes(message))) return text;
+    const reason = [...mediaNetworkErrors, '视频文件损坏', '视频因格式不支持', '视频运行失败']
+      .find(message => text.includes(message));
+    if (!hidden && reason) return reason;
   }
   return '';
 }
@@ -98,7 +101,17 @@ async function waitForStudyMedia(scope: StudyTaskScope, doc: Document): Promise<
   return undefined;
 }
 
-type MediaPlayResult = { ok: true } | { ok: false; message: string; blocked?: boolean };
+interface MediaFailure { message: string; transient?: boolean }
+type MediaPlayResult = { ok: true } | ({ ok: false; blocked?: boolean } & MediaFailure);
+
+function mediaFailure(media: HTMLMediaElement, dialog = ''): MediaFailure | undefined {
+  switch (media.error?.code) {
+    case 2: return { message: '网络错误导致视频加载失败', transient: true };
+    case 3: return { message: '视频解码失败' };
+    case 4: return { message: '视频格式或来源不受支持' };
+  }
+  if (dialog) return { message: dialog, transient: mediaNetworkErrors.includes(dialog) };
+}
 
 /** 播放被浏览器拦截时，把拒绝原因转成可操作提示。 */
 async function playWithAutoplayResult(media: HTMLMediaElement): Promise<MediaPlayResult> {
@@ -111,10 +124,15 @@ async function playWithAutoplayResult(media: HTMLMediaElement): Promise<MediaPla
     if (text.includes("failed because the user didn't interact with the document first") || text.includes('NotAllowedError')) {
       return { ok: false, blocked: true, message: '播放音视频失败：浏览器要求先与页面交互。请先点击一次页面上的任意位置（或播放按钮），再点击“继续学习”，后续无需重复点击。' };
     }
-    if (text.includes('The element has no supported sources')) {
-      return { ok: false, message: '当前视频因格式或编码问题无法播放，请手动处理。' };
+    const native = mediaFailure(media);
+    if (native) return { ok: false, ...native };
+    if (text.includes('AbortError') && media.networkState === media.NETWORK_LOADING) {
+      return { ok: false, message: '视频仍在加载，播放请求中断', transient: true };
     }
-    return { ok: false, message: '播放视频时发生未知错误，请手动检查播放器。' };
+    if (text.includes('NotSupportedError') || text.includes('The element has no supported sources')) {
+      return { ok: false, message: '视频格式或来源不受支持' };
+    }
+    return { ok: false, message: '播放器未能开始播放' };
   }
 }
 
@@ -128,6 +146,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
   if (!media) return attention('3 分钟内没有找到可播放的音视频，请刷新或手动处理。');
   if (!doc.querySelector('#video,#audio')) return attention('视频检测不到，请尝试刷新或者手动切换下一章。');
   const activeMedia = media;
+  const isVideo = activeMedia.tagName === 'VIDEO';
   const originalAutoplay = activeMedia.autoplay;
   const mediaSettings = new StudyMediaSettings(activeMedia, scope, preferences());
   const bar = doc.querySelector<HTMLElement>('.vjs-control-bar');
@@ -140,15 +159,18 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     let cleaned = false;
     let recovering = false;
     let resumePending = false;
-    let recoveryFailed = false;
+    let recoveryFailure: MediaFailure | undefined;
     let playbackGeneration = 0;
     let ignoredDialog = '';
-    let reloadCleanup: (() => void) | undefined;
+    let cancelRecoveryWait: (() => void) | undefined;
     let faceWait: Promise<boolean> | undefined;
     let quiz: ReturnType<typeof watchVideoQuiz> | undefined;
     let quizWasShown = false;
+    let quizBlocked = false;
+    let resumeAfterQuiz = false;
+    let completionDeadline: number | undefined;
     let lastProgress: { phase: StudyPlaybackPhase; message: string } | undefined;
-    const timers: { reload?: number; start?: number; skip?: number } = {};
+    const timers: { reload?: number; start?: number; skip?: number; completion?: number } = {};
     const hasFace = () => hasFaceRecognition(entry.owner) || hasNewFaceRecognition(entry.owner);
     const progress: ReportProgress = (phase, message) => {
       if (settled || scope.signal.aborted || (lastProgress?.phase === phase && lastProgress.message === message)) return;
@@ -156,8 +178,14 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       lastProgress = { phase, message };
       report(phase, message);
     };
-    const onPlaying = () => {
-      if (!hasFace() && !recovering && !quiz?.isBlocking()) progress('playing', `音视频正在播放（${mediaSettings.describeRate()}）。`);
+    const onPlaying = (event?: Event) => {
+      if (settled || scope.signal.aborted) return;
+      if (quizBlocked || quiz?.isBlocking()) {
+        if (!activeMedia.paused && !activeMedia.ended) activeMedia.pause();
+        return;
+      }
+      if (event) clearPendingSkip();
+      if (!hasFace() && !recovering) progress('playing', `音视频正在播放（${mediaSettings.describeRate()}）。`);
     };
     const onRateChange = () => {
       mediaSettings.observeRate();
@@ -178,9 +206,10 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       playbackGeneration += 1;
       if (timers.reload !== undefined) entry.owner.clearInterval(timers.reload);
       if (timers.start !== undefined) entry.owner.clearTimeout(timers.start);
-      if (timers.skip !== undefined) entry.owner.clearTimeout(timers.skip);
+      clearPendingSkip();
+      if (timers.completion !== undefined) entry.owner.clearTimeout(timers.completion);
       quiz?.dispose();
-      reloadCleanup?.();
+      cancelRecoveryWait?.();
       activeMedia.removeEventListener('pause', playFunction);
       activeMedia.removeEventListener('ended', onEnded);
       activeMedia.removeEventListener('error', onError);
@@ -211,56 +240,121 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       reject(new DOMException('音视频播放已取消。', 'AbortError'));
     }
 
+    function ownsMedia(): boolean {
+      if (settled || !activeMedia.isConnected || findStudyMedia(doc) !== activeMedia) return false;
+      try { scope.check(); return true; } catch { return false; }
+    }
+
+    function finishPassedVideo(): boolean {
+      if (!isVideo || !activeMedia.ended || !isStudyTaskPassed(entry)) return false;
+      finish(acted('视频播放结束，平台已确认任务点完成。'));
+      return true;
+    }
+
+    function checkVideoEnd(): void {
+      timers.completion = undefined;
+      if (!ownsMedia() || !activeMedia.ended) {
+        completionDeadline = undefined;
+        return;
+      }
+      if (finishPassedVideo()) return;
+      if (quizBlocked || quiz?.isBlocking()) completionDeadline = undefined;
+      else {
+        completionDeadline ??= Date.now() + 30_000;
+        progress('confirming', '视频播放结束，等待平台确认任务点完成。');
+        if (Date.now() >= completionDeadline) {
+          finish(attention('视频已播放结束，平台仍未确认任务点完成，请检查播放器后继续。'));
+          return;
+        }
+      }
+      if (!settled) timers.completion = entry.owner.setTimeout(checkVideoEnd, 250);
+    }
+
     function onEnded(): void {
-      if (recovering || quiz?.isBlocking()) return;
-      finish(acted('音视频播放结束，等待目录绿勾确认。'));
+      if (!isVideo) {
+        if (!recovering) finish(acted('音视频播放结束，等待目录绿勾确认。'));
+        return;
+      }
+      if (timers.completion === undefined) checkVideoEnd();
+    }
+
+    function flushQuizResume(): void {
+      if (!resumeAfterQuiz || settled || scope.signal.aborted || recovering || resumePending || quizBlocked || quiz?.isBlocking()) return;
+      resumeAfterQuiz = false;
+      if (activeMedia.ended) onEnded();
+      else if (!preferences().autoResume) {
+        if (!activeMedia.paused) activeMedia.pause();
+        progress('manual-play', '视频题已结束，自动续播已关闭，请手动播放。');
+      } else if (!activeMedia.paused) onPlaying();
+      else void playFunction();
     }
 
     function onQuizState(blocked: boolean, message: string): void {
       if (settled || scope.signal.aborted) return;
-      if (blocked) {
+      if (blocked && !quizBlocked) {
         quizWasShown = true;
+        resumeAfterQuiz = false;
+        playbackGeneration += 1;
+        cancelRecoveryWait?.();
+        clearPendingSkip();
+      }
+      quizBlocked = blocked;
+      if (activeMedia.ended) {
+        onEnded();
+        if (settled) return;
+      }
+      if (blocked) {
         if (!activeMedia.paused && !activeMedia.ended) activeMedia.pause();
         if (!hasFace()) progress('video-quiz', message);
-      } else if (activeMedia.ended) onEnded();
-      else if (!activeMedia.paused) onPlaying();
-      else if (preferences().autoResume) void playFunction();
-      else progress('manual-play', '视频题已结束，自动续播已关闭，请手动播放。');
+      } else if (!activeMedia.ended) {
+        resumeAfterQuiz = true;
+        flushQuizResume();
+      }
     }
 
-    function skipFailedMedia(): void {
+    function clearPendingSkip(): void {
+      if (timers.skip === undefined) return;
+      entry.owner.clearTimeout(timers.skip);
+      timers.skip = undefined;
+    }
+
+    function skipFailedMedia(failure: MediaFailure): void {
       if (timers.skip !== undefined || settled) return;
       timers.skip = entry.owner.setTimeout(() => {
-        finish({ status: 'acted', chapterIncomplete: true, message: '音视频在 1 倍速下仍无法播放，已跳过并继续，请手动检查该任务。' });
+        timers.skip = undefined;
+        if (activeMedia.ended || quizBlocked || quiz?.isBlocking()) return;
+        if (!ownsMedia()) { cancelled(); return; }
+        finish({ status: 'acted', chapterIncomplete: true, message: `${failure.message}，已跳过并继续。该任务点仍需手动处理。` });
       }, 3000);
     }
 
     /** 清除原生错误并等待元数据，之后才能恢复位置；保留播放器及其进度上报插件。 */
-    function reloadMedia(position: number): Promise<boolean> {
+    function reloadMedia(position: number): Promise<MediaFailure | undefined> {
       scope.check();
       return new Promise(resolveReload => {
         let finished = false;
-        const complete = (ready: boolean): void => {
+        const complete = (failure?: MediaFailure): void => {
           if (finished) return;
           finished = true;
           mediaSettings.setReloading(false);
           entry.owner.clearTimeout(timeout);
           activeMedia.removeEventListener('loadedmetadata', onReady);
           activeMedia.removeEventListener('error', onFailure);
-          reloadCleanup = undefined;
-          resolveReload(ready);
+          cancelRecoveryWait = undefined;
+          resolveReload(failure);
         };
-        const onFailure = (): void => complete(false);
+        const onFailure = (): void => complete(mediaFailure(activeMedia) ?? { message: '播放器重新加载失败' });
         const onReady = (): void => {
           try {
             scope.check();
+            if (!ownsMedia()) { onFailure(); return; }
             const duration = activeMedia.duration;
             activeMedia.currentTime = Number.isFinite(duration) && duration > 0 ? Math.min(position, duration) : position;
-            complete(true);
-          } catch { complete(false); }
+            complete();
+          } catch { complete({ message: '播放器未能恢复原播放位置' }); }
         };
-        const timeout = entry.owner.setTimeout(onFailure, 15000);
-        reloadCleanup = onFailure;
+        const timeout = entry.owner.setTimeout(() => complete({ message: '播放器重新加载超时', transient: true }), 15000);
+        cancelRecoveryWait = onFailure;
         activeMedia.addEventListener('loadedmetadata', onReady);
         activeMedia.addEventListener('error', onFailure);
         try {
@@ -275,7 +369,26 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
           activeMedia.autoplay = false;
           mediaSettings.setReloading(true);
           activeMedia.load();
-        } catch { complete(false); }
+        } catch { onFailure(); }
+      });
+    }
+
+    /** play() can stay pending while the restored position is still buffering. */
+    function playRecoveredMedia(): Promise<MediaPlayResult> {
+      return new Promise(resolvePlayback => {
+        function complete(result: MediaPlayResult): void {
+          if (cancelRecoveryWait !== cancel) return;
+          entry.owner.clearTimeout(timeout);
+          cancelRecoveryWait = undefined;
+          resolvePlayback(result);
+        }
+        function cancel(): void { complete({ ok: false, message: '视频恢复播放已中断' }); }
+        const timeout = entry.owner.setTimeout(() => {
+          complete({ ok: false, message: '等待视频重新加载并开始播放超时', transient: true });
+          if (ownsMedia() && !activeMedia.paused) activeMedia.pause();
+        }, 15000);
+        cancelRecoveryWait = cancel;
+        void playWithAutoplayResult(activeMedia).then(complete);
       });
     }
 
@@ -291,29 +404,43 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       try { return await faceWait; } finally { faceWait = undefined; }
     }
 
-    async function recoverMedia(): Promise<void> {
-      if (settled || scope.signal.aborted || timers.skip !== undefined || quiz?.isBlocking()) return;
-      if (recovering) { recoveryFailed = true; return; }
+    async function recoverMedia(initialFailure: MediaFailure = { message: '播放器未能开始播放' }): Promise<void> {
+      if (settled || scope.signal.aborted || activeMedia.ended || timers.skip !== undefined || quizBlocked || quiz?.isBlocking()) return;
+      if (recovering) {
+        recoveryFailure = initialFailure;
+        cancelRecoveryWait?.();
+        return;
+      }
       recovering = true;
-      playbackGeneration += 1;
+      const generation = ++playbackGeneration;
+      const interrupted = () => settled || scope.signal.aborted || generation !== playbackGeneration
+        || activeMedia.ended || quizBlocked || quiz?.isBlocking();
       if (timers.start !== undefined) entry.owner.clearTimeout(timers.start);
       const position = Number.isFinite(activeMedia.currentTime) ? Math.max(0, activeMedia.currentTime) : 0;
+      let failure = initialFailure;
+      let triedAtOne = false;
       try {
         for (;;) {
           scope.check();
-          const lowerRate = mediaSettings.lowerRate();
-          if (lowerRate === undefined) { skipFailedMedia(); return; }
+          if (interrupted()) return;
+          if (!ownsMedia()) { cancelled(); return; }
+          const rate = mediaSettings.recoveryRate(failure.transient === true && !triedAtOne);
+          if (rate === undefined) { skipFailedMedia(failure); return; }
+          triedAtOne ||= rate === 1;
           await waitForFace();
-          if (quiz?.isBlocking()) return;
-          progress('recovering', `播放异常，正在降至 ${lowerRate} 倍速并恢复播放位置。`);
+          if (interrupted()) return;
+          progress('recovering', `${failure.message}，正在以 ${rate} 倍速重新加载并恢复播放位置。`);
           ignoredDialog = mediaLoadError(doc);
           activeMedia.pause();
-          recoveryFailed = false;
-          const ready = await reloadMedia(position);
+          recoveryFailure = undefined;
+          const reloadFailure = await reloadMedia(position);
           scope.check();
-          if (settled) return;
-          if (!ready || recoveryFailed) continue;
+          if (interrupted()) return;
+          if (!ownsMedia()) { cancelled(); return; }
+          const loadFailed = recoveryFailure ?? reloadFailure;
+          if (loadFailed) { failure = loadFailed; continue; }
           await mediaSettings.applyRate(true);
+          if (interrupted()) return;
           if (!mediaLoadError(doc)) ignoredDialog = '';
           if (!preferences().autoResume) {
             progress('manual-play', `已恢复播放位置（${mediaSettings.describeRate()}），自动续播已关闭，请手动播放。`);
@@ -321,28 +448,33 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
           }
           await waitForFace();
           await scope.wait(1000);
-          if (settled) return;
+          if (interrupted()) return;
           if (!preferences().autoResume) { progress('manual-play', '验证已结束，自动续播已关闭，请手动播放。'); return; }
           await mediaSettings.applyRate();
-          if (quiz?.isBlocking()) return;
-          const result = await playWithAutoplayResult(activeMedia);
+          if (interrupted()) return;
+          const result = await playRecoveredMedia();
           scope.check();
-          if (settled) return;
+          if (interrupted()) return;
           if (!result.ok && result.blocked) { finish(attention(result.message)); return; }
-          if (!result.ok || recoveryFailed) continue;
-          if (!quiz?.isBlocking()) progress('playing', `已恢复播放（${mediaSettings.describeRate()}）。`);
+          const playFailed = recoveryFailure ?? (result.ok ? undefined : result);
+          if (playFailed) { failure = playFailed; continue; }
+          progress('playing', `已恢复播放（${mediaSettings.describeRate()}）。`);
           return;
         }
       } catch {
-        if (!settled) {
-          try { scope.check(); finish(attention('视频降速恢复失败，请手动检查播放器后继续学习。')); }
+        if (!settled && generation === playbackGeneration) {
+          try { scope.check(); finish(attention('视频播放恢复失败，请手动检查播放器后继续学习。')); }
           catch { cancelled(); }
         }
-      } finally { recovering = false; }
+      } finally {
+        recovering = false;
+        flushQuizResume();
+      }
     }
 
     function onError(): void {
-      if (activeMedia.error?.code !== 1) void recoverMedia();
+      const failure = mediaFailure(activeMedia);
+      if (failure) void recoverMedia(failure);
     }
 
     async function playMedia(): Promise<void> {
@@ -353,21 +485,22 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         return;
       }
       await mediaSettings.applyRate();
-      if (settled || recovering || generation !== playbackGeneration || timers.skip !== undefined || quiz?.isBlocking()
+      if (settled || recovering || activeMedia.ended || generation !== playbackGeneration || timers.skip !== undefined
+          || quizBlocked || quiz?.isBlocking()
           || (quizWasShown && !preferences().autoResume)) return;
       const result = await playWithAutoplayResult(activeMedia);
-      if (settled || recovering || scope.signal.aborted || generation !== playbackGeneration) return;
+      if (settled || recovering || scope.signal.aborted || generation !== playbackGeneration || quizBlocked || quiz?.isBlocking()) return;
       scope.check();
       if (!result.ok) {
         if (result.blocked) finish(attention(result.message));
-        else await recoverMedia();
+        else await recoverMedia(result);
       } else onPlaying();
     }
 
     async function playFunction(): Promise<void> {
-      if (settled || scope.signal.aborted || recovering || resumePending || faceWait || timers.skip !== undefined) return;
+      if (settled || scope.signal.aborted || recovering || resumePending || faceWait || activeMedia.ended || timers.skip !== undefined) return;
       const face = hasFace();
-      if (!face && quiz?.isBlocking()) return;
+      if (!face && (quizBlocked || quiz?.isBlocking())) return;
       if (!preferences().autoResume && !face) return;
       resumePending = true;
       const generation = playbackGeneration;
@@ -385,7 +518,10 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         }
       } catch {
         if (!settled && !scope.signal.aborted && generation === playbackGeneration) void recoverMedia();
-      } finally { resumePending = false; }
+      } finally {
+        resumePending = false;
+        flushQuizResume();
+      }
     }
 
     if (scope.signal.aborted) {
@@ -405,26 +541,29 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       scope.check();
       if (settled) return;
       fixedVideoProgress(doc);
-      if (quizPolicy !== 'ignore') {
+      if (isVideo && quizPolicy !== 'ignore') {
         quiz = watchVideoQuiz(doc, {
           mode: quizPolicy, signal: scope.signal, resolve: resolveQuiz, onState: onQuizState,
-          isCurrent: () => {
-            if (settled || !activeMedia.isConnected || findStudyMedia(doc) !== activeMedia) return false;
-            try { scope.check(); return true; } catch { return false; }
-          },
+          canAutoContinue: () => preferences().autoResume,
+          isCurrent: () => ownsMedia() && !finishPassedVideo(),
         });
+        if (settled) { quiz.dispose(); return; }
       }
       // “静音播放”直接映射到媒体元素的 muted 标志。
       mediaSettings.applyMute();
-      // 每个音视频任务都从 0 开始播放，再在下一次调度时启动。
-      activeMedia.currentTime = 0;
+      // 保留已播完或正在答题的视频位置。
+      if (isVideo && activeMedia.ended) onEnded();
+      else if (!quizBlocked) activeMedia.currentTime = 0;
+      if (settled) return;
 
       timers.reload = entry.owner.setInterval(() => {
         if (settled || recovering || timers.skip !== undefined) return;
+        if (activeMedia.ended) { if (isVideo) onEnded(); return; }
         if (hasFace()) { void playFunction(); return; }
         const dialog = mediaLoadError(doc);
         if (!dialog) ignoredDialog = '';
-        if ((activeMedia.error && activeMedia.error.code !== 1) || (dialog && dialog !== ignoredDialog)) void recoverMedia();
+        const failure = mediaFailure(activeMedia, dialog === ignoredDialog ? '' : dialog);
+        if (failure) void recoverMedia(failure);
       }, 3000);
 
       const generation = playbackGeneration;

@@ -1,8 +1,19 @@
 import { isPlatformUrl } from '../../../shared/sites';
+import type { StudyCardIdentity } from '../types';
 
 export function isChapterStudyUrl(value: string): boolean {
   if (!isPlatformUrl(value, 'chaoxing')) return false;
   return /^\/(?:mooc-ans\/)?mycourse\/studentstudy\/?$/i.test(new URL(value).pathname);
+}
+
+export function readStudyCardLocation(value: string | undefined): StudyCardIdentity | undefined {
+  if (!value || !isPlatformUrl(value, 'chaoxing')) return undefined;
+  const url = new URL(value);
+  if (!/\/knowledge\/cards\/?$/.test(url.pathname)) return undefined;
+  const chapterId = url.searchParams.get('knowledgeid') ?? url.searchParams.get('knowledgeId');
+  const index = url.searchParams.get('num') ?? '0';
+  if (!chapterId || !/^\d{1,30}$/.test(chapterId) || !/^\d{1,3}$/.test(index)) return undefined;
+  return { chapterId, cardIndex: Number(index) };
 }
 
 export interface ChapterEntry {

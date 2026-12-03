@@ -109,10 +109,10 @@ function install(): void {
     if (platform.id === 'chaoxing' && studyClient && editorClient && questionAnswer) {
       const answer = questionAnswer;
       study = createStudyController({ document, isEnabled: () => loaded && isFeatureEnabled(settings, 'chapter-study'), runtime: studyClient.runtime,
-        resolveVideoQuiz: createVideoQuizResolver(answerEnabled, waitBeforeFill),
+        resolveVideoQuiz: createVideoQuizResolver(() => answerEnabled() && isFeatureEnabled(settings, 'ai-answer'), waitBeforeFill),
         chapterTestHandler: async (target, context) => {
           if (context.preferences.chapterAnswer === false) return { status: 'skipped', message: '章节测验自动答题已关闭，需手动完成。' };
-          return answer.runChapter(target, context.signal, context.preferences.chapterAnswerFinish ?? 'save');
+          return answer.runChapter(target, context.signal, context.preferences.chapterAnswerFinish ?? 'save', context.discoveryDeadline);
         },
       });
       ai = createAiAnswerController({
@@ -153,11 +153,12 @@ function install(): void {
       version: chrome.runtime.getManifest().version,
     });
     if (questionAnswer) {
-      const answerSettingsChanged = () => { questionAnswer?.settingsChanged(); study?.answerSettingsChanged(); floatingPanel?.update(settings); };
-      subscribeApiStatus(() => { ai?.settingsChanged(); answerSettingsChanged(); });
+      const answerSettingsChanged = () => { questionAnswer?.settingsChanged(); floatingPanel?.update(settings); };
+      const aiSettingsChanged = () => { ai?.settingsChanged(); study?.answerSettingsChanged(); answerSettingsChanged(); };
+      subscribeApiStatus(aiSettingsChanged);
       subscribeQuestionBankStatus(answerSettingsChanged);
       subscribeAnswerSource(answerSettingsChanged);
-      subscribeAnswerPacing(() => { ai?.settingsChanged(); answerSettingsChanged(); });
+      subscribeAnswerPacing(aiSettingsChanged);
     }
     subscribeUiPreferences((preferences) => floatingPanel?.updatePreferences?.(preferences));
   }

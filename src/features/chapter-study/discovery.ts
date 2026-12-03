@@ -1,4 +1,5 @@
 import type { StudyFrameSnapshot, StudyTask, StudyTaskType } from './types';
+import { readStudyCardLocation } from './adapters/chapter';
 
 export interface StudyPageWindow extends Window {
   attachments?: unknown;
@@ -20,7 +21,7 @@ function record(value: unknown): Metadata | undefined {
 }
 
 function textId(value: unknown): string {
-  return (typeof value === 'string' || typeof value === 'number') && String(value).length <= 500 ? String(value) : '';
+  return (typeof value === 'string' || typeof value === 'number') && String(value).length <= 100 ? String(value) : '';
 }
 
 function truth(value: unknown): boolean { return value === true || value === 1 || value === '1' || value === 'true'; }
@@ -32,11 +33,20 @@ function readData(element: Element | null): Metadata | undefined {
   try { return record(JSON.parse(value)); } catch { return undefined; }
 }
 
-function attachmentList(win: StudyPageWindow): Attachment[] {
+function attachmentList(win: StudyPageWindow): Attachment[] | undefined {
   try {
-    const value = win.attachments ?? win.mArg?.attachments;
-    return Array.isArray(value) ? value.filter(item => Boolean(record(item))) as Attachment[] : [];
-  } catch { return []; }
+    const value = Array.isArray(win.attachments) ? win.attachments : win.mArg?.attachments;
+    return Array.isArray(value) && value.every(item => Boolean(record(item))) ? value as Attachment[] : undefined;
+  } catch { return undefined; }
+}
+
+function attachmentId(item: Attachment): string {
+  return textId(item.jobid) || textId(item.property?._jobid);
+}
+
+function frameJobId(frame: Element): string {
+  const data = readData(frame);
+  return textId(frame.getAttribute('jobid')) || textId(data?.jobid) || textId(data?._jobid);
 }
 
 function ancestry(win: StudyPageWindow): StudyPageWindow[] {
@@ -72,8 +82,24 @@ function metadata(win: StudyPageWindow, element?: Element): Metadata[] {
 function localJobId(win: StudyPageWindow): string {
   try {
     const params = new URL(win.location.href).searchParams;
-    return params.get('jobid') ?? params.get('_jobid') ?? '';
+    return textId(params.get('jobid')) || textId(params.get('_jobid'));
   } catch { return ''; }
+}
+
+export function isStudyTaskPassed({ task, owner, element }: DiscoveredStudyTask): boolean {
+  const jobId = task.jobId;
+  if (!jobId) return false;
+  const matchesJob = (item: Metadata) => (textId(item.jobid) || textId(item._jobid)) === jobId;
+  if (metadata(owner, element).some(item => matchesJob(item) && truth(item.isPassed))) return true;
+  for (const win of ancestry(owner)) {
+    if (attachmentList(win)?.some(item => attachmentId(item) === jobId && truth(item.isPassed))) return true;
+    try {
+      const frame = win.frameElement;
+      if (!frame?.isConnected || !frame.parentElement?.classList.contains('ans-job-finished')) continue;
+      if (frameJobId(frame) === jobId) return true;
+    } catch { /* A cross-origin parent cannot confirm completion locally. */ }
+  }
+  return false;
 }
 
 function titleFor(property: Metadata | undefined, type: StudyTaskType): string {
@@ -85,11 +111,20 @@ function titleFor(property: Metadata | undefined, type: StudyTaskType): string {
   return typeof title === 'string' && title.trim() ? title.trim().slice(0, 300) : fallback[type];
 }
 
+function taskJobId(win: StudyPageWindow, data: Metadata[]): string {
+  const metadataId = data.map(item => textId(item.jobid) || textId(item._jobid)).find(Boolean);
+  if (metadataId) return metadataId;
+  try {
+    if (win.frameElement) return frameJobId(win.frameElement) || localJobId(win);
+  } catch { /* The URL can still identify a cross-origin child task. */ }
+  return localJobId(win);
+}
+
 function matchTask(win: StudyPageWindow, type: StudyTaskType, element?: Element): StudyTask | undefined {
   const data = metadata(win, element);
-  const jobId = data.map(item => textId(item.jobid ?? item._jobid)).find(Boolean) || localJobId(win);
-  const lists = ancestry(win).flatMap(attachmentList);
-  const attachment = jobId ? lists.find(item => textId(item.jobid ?? item.property?._jobid) === jobId) : undefined;
+  const jobId = taskJobId(win, data);
+  const lists = ancestry(win).flatMap(owner => attachmentList(owner) ?? []);
+  const attachment = jobId ? lists.find(item => attachmentId(item) === jobId) : undefined;
   if (attachment) {
     if (truth(attachment.isPassed) || !truth(attachment.job)) {
       if (type !== 'chapter-test') return undefined;
@@ -118,16 +153,15 @@ function parentOwnsReader(win: StudyPageWindow): boolean {
   } catch { return false; }
 }
 
-function owningChapterId(win: StudyPageWindow): string | undefined {
+function snapshotScope(win: StudyPageWindow): Pick<StudyFrameSnapshot, 'chapterId' | 'cardIndex'> {
   for (const owner of ancestry(win)) {
-    const url = new URL(owner.location.href);
-    if (/\/knowledge\/cards/.test(url.pathname)) {
-      return url.searchParams.get('knowledgeid') ?? url.searchParams.get('knowledgeId') ?? undefined;
-    }
+    const card = readStudyCardLocation(owner.location.href);
+    if (card) return card;
   }
   const local = new URL(win.location.href).searchParams;
-  return local.get('knowledgeid') ?? local.get('knowledgeId')
-    ?? win.document.querySelector<HTMLInputElement>('#curChapterId')?.value ?? undefined;
+  const chapterId = local.get('knowledgeid') ?? local.get('knowledgeId')
+    ?? win.document.querySelector<HTMLInputElement>('#curChapterId')?.value;
+  return chapterId && /^\d{1,30}$/.test(chapterId) ? { chapterId } : {};
 }
 
 export function readStudyDocumentKey(win: Window, documentId: string): string {
@@ -153,9 +187,13 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
   const hyperlink = doc.querySelector('#hyperlink');
   const isReader = /\/readsvr\/book\/mooc/.test(win.location.pathname);
   let readerLoading = false;
+  const finishedJobIds = new Set<string>();
   if (video) candidates.push({ type: 'video', element: video });
   else if (test) {
-    if (!doc.querySelector('.testTit_status_complete')) candidates.push({ type: 'chapter-test', element: test });
+    if (doc.querySelector('.testTit_status_complete')) {
+      const jobId = taskJobId(win, metadata(win, test));
+      if (jobId) finishedJobIds.add(jobId);
+    } else candidates.push({ type: 'chapter-test', element: test });
   } else if (courseware) candidates.push({ type: 'courseware', element: courseware });
   else if (timedReader) {
     try {
@@ -180,17 +218,39 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
     }
     else {
       const data = metadata(win, candidate.element);
-      const jobId = data.map(item => textId(item.jobid ?? item._jobid)).find(Boolean) || localJobId(win);
-      const attached = ancestry(win).flatMap(attachmentList).find(item => textId(item.jobid ?? item.property?._jobid) === jobId);
+      const jobId = taskJobId(win, data);
+      const attached = ancestry(win).some(owner => attachmentList(owner)?.some(item => attachmentId(item) === jobId));
       if (!attached) warnings.push(`已发现${titleFor(undefined, candidate.type)}，但无法关联未完成任务点，已保留人工处理。`);
     }
   }
-  const lists = attachmentList(win);
-  const isCard = /\/knowledge\/cards/.test(win.location.pathname);
+  const isCard = Boolean(readStudyCardLocation(win.location.href));
+  const list = isCard ? attachmentList(win) : undefined;
+  const pending = new Set<string>();
+  let pendingWithoutId = false;
+  for (const item of list ?? []) {
+    const jobId = attachmentId(item);
+    if (truth(item.isPassed) && jobId) finishedJobIds.add(jobId);
+    else if (truth(item.job)) {
+      if (jobId) pending.add(jobId);
+      else pendingWithoutId = true;
+    }
+  }
+  if (isCard) for (const frame of doc.querySelectorAll('iframe')) {
+    const data = readData(frame);
+    const jobId = frameJobId(frame);
+    if (truth(data?.isPassed) || frame.parentElement?.classList.contains('ans-job-finished')) {
+      if (jobId) finishedJobIds.add(jobId);
+    } else if (truth(data?.job) || truth(data?.isJob) || truth(data?.isTaskPoint)) {
+      if (jobId) pending.add(jobId);
+      else pendingWithoutId = true;
+    }
+  }
+  for (const jobId of finishedJobIds) pending.delete(jobId);
   return { documentKey, tasks: entries.map(entry => entry.task), entries,
-    chapterId: owningChapterId(win),
-    ...(isCard ? { attachmentJobIds: lists.filter(item => truth(item.job) && !truth(item.isPassed))
-      .map(item => textId(item.jobid ?? item.property?._jobid)).filter(Boolean) } : {}),
-    cardReady: isCard && !readerLoading && doc.readyState !== 'loading' && (lists.length > 0 || Boolean(doc.body)),
+    ...snapshotScope(win),
+    ...(list ? { attachmentInventoryReady: true } : {}),
+    ...(list || pending.size ? { attachmentJobIds: [...pending] } : {}),
+    ...(finishedJobIds.size ? { finishedJobIds: [...finishedJobIds] } : {}),
+    cardReady: isCard && !readerLoading && !pendingWithoutId && doc.readyState !== 'loading',
     ...(warnings.length ? { warning: warnings.join(' ') } : {}) };
 }

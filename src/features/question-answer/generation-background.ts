@@ -7,9 +7,10 @@ import { requireQuestionBankConfig } from '../question-bank/background';
 import { queryQuestionBank, QuestionBankError } from '../question-bank/service';
 import { QUESTION_BANK_SETTINGS_KEY } from '../question-bank/types';
 import { readStoredSettings } from '../toolbox-settings/background';
-import { SETTINGS_KEY } from '../toolbox-settings/types';
+import { normalizeSettings, SETTINGS_KEY } from '../toolbox-settings/types';
 import { waitForProvider } from '../answer-pacing/background';
 import { PACING_SETTINGS_KEY } from '../answer-pacing/types';
+import { isStudyQuizQuestion } from '../chapter-study/protocol';
 import { isPreparedQuestion } from './protocol';
 import { generateQuestionReview, isQuestionReviewRequest, QuestionReviewError } from './review';
 import { readAnswerSourcesStatus } from './source-background';
@@ -18,7 +19,7 @@ import { ANSWER_GENERATION_PORT, ANSWER_PREFERENCES_KEY, type AnswerResult, type
 
 export { ANSWER_GENERATION_PORT } from './types';
 
-const activeTabs = new Map<number, AbortController>();
+const activeTabs = new Map<number, { abort: AbortController; videoQuiz: boolean }>();
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const only = (value: object, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 
@@ -60,10 +61,11 @@ export function validatePreparedQuestion(value: unknown): value is PreparedQuest
   return boundedText({ ...question, images: [] });
 }
 
-async function requireAnswerEnabled(ai = false): Promise<void> {
+async function requireAnswerEnabled(ai = false, videoQuiz = false): Promise<void> {
   const settings = await readStoredSettings();
   if (!settings.enabled || !settings.features['question-answer']) throw new QuestionGenerationError('题库与 AI 答题已关闭，请先开启功能。');
   if (ai && !settings.features['ai-answer']) throw new QuestionGenerationError('AI 作答已关闭，未请求模型；请启用后重试。');
+  if (videoQuiz && !settings.features['chapter-study']) throw new QuestionGenerationError('章节学习已关闭，未请求视频题答案。');
 }
 
 export async function resolveQuestionAnswer(
@@ -100,7 +102,14 @@ export async function resolveQuestionAnswer(
   } else if (source === 'prefer-bank') {
     onStatus(program ? '程序题将由 AI 生成代码…' : incomplete ? '本题含未识别文字，跳过言溪题库，正在使用 AI…' : '未配置言溪题库，正在使用 AI 答题…');
   }
-  await requireAnswerEnabled(true);
+  return generateAiQuestion(prepared, signal, onProgress, onStatus);
+}
+
+async function generateAiQuestion(
+  prepared: PreparedQuestion, signal: AbortSignal, onProgress: (text: string) => void,
+  onStatus: (text: string) => void, videoQuiz = false,
+): Promise<AnswerResult> {
+  await requireAnswerEnabled(true, videoQuiz);
   const config = await requireApiConfig().catch(() => { throw new QuestionGenerationError('AI 配置不可用，请在设置页检查接口、模型和域名授权。'); });
   if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
   await waitForProvider('ai', signal, onStatus);
@@ -128,13 +137,21 @@ export async function resolveQuestionReview(
 }
 
 export function installQuestionGenerationBroker(): void {
-  chrome.tabs.onRemoved.addListener(tabId => { activeTabs.get(tabId)?.abort(); activeTabs.delete(tabId); });
+  chrome.tabs.onRemoved.addListener(tabId => { activeTabs.get(tabId)?.abort.abort(); activeTabs.delete(tabId); });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && [SETTINGS_KEY, API_SETTINGS_KEY, QUESTION_BANK_SETTINGS_KEY, ANSWER_PREFERENCES_KEY, PACING_SETTINGS_KEY].some(key => changes[key])) {
-      for (const abort of activeTabs.values()) abort.abort();
+    if (area !== 'local') return;
+    const settings = changes[SETTINGS_KEY];
+    const before = normalizeSettings(settings?.oldValue);
+    const after = normalizeSettings(settings?.newValue);
+    const aiChanged = Boolean(changes[API_SETTINGS_KEY] || changes[PACING_SETTINGS_KEY])
+      || before.enabled !== after.enabled
+      || (['chapter-study', 'question-answer', 'ai-answer'] as const).some(id => before.features[id] !== after.features[id]);
+    const sourcesChanged = Boolean(settings || changes[QUESTION_BANK_SETTINGS_KEY] || changes[ANSWER_PREFERENCES_KEY]);
+    for (const request of activeTabs.values()) {
+      if (aiChanged || (!request.videoQuiz && sourcesChanged)) request.abort.abort();
     }
   });
-  chrome.permissions.onRemoved.addListener(() => { for (const abort of activeTabs.values()) abort.abort(); });
+  chrome.permissions.onRemoved.addListener(() => { for (const request of activeTabs.values()) request.abort.abort(); });
   chrome.runtime.onConnect.addListener(port => {
     if (port.name !== ANSWER_GENERATION_PORT) return;
     const sender = port.sender;
@@ -175,7 +192,7 @@ export function installQuestionGenerationBroker(): void {
         void (async () => {
           try {
             if (activeTabs.has(tabId)) throw new QuestionGenerationError('当前标签页已有答题或复检请求，请暂停后重试。');
-            activeTabs.set(tabId, abort); heartbeat();
+            activeTabs.set(tabId, { abort, videoQuiz: false }); heartbeat();
             const result = await resolveQuestionReview(request, abort.signal,
               text => send({ type: 'progress', text }), text => send({ type: 'status', text }));
             send({ type: 'review-result', result });
@@ -183,15 +200,18 @@ export function installQuestionGenerationBroker(): void {
             send({ type: 'error', error: generationErrorMessage(error) });
           } finally {
             clearHeartbeat();
-            if (activeTabs.get(tabId) === abort) activeTabs.delete(tabId);
+            if (activeTabs.get(tabId)?.abort === abort) activeTabs.delete(tabId);
           }
         })();
         return;
       }
-      if (message.type !== 'generate' || started) return;
+      const videoQuiz = message.type === 'generate-video-quiz';
+      if (started || (message.type !== 'generate' && !videoQuiz)) return;
       started = true;
-      if (!only(message, ['type', 'prepared', 'source']) || !validatePreparedQuestion(message.prepared)
-          || !['prefer-bank', 'bank', 'ai'].includes(String(message.source))) {
+      if (!validatePreparedQuestion(message.prepared)
+          || (videoQuiz
+            ? !isSupportedContent(sender, 'chaoxing') || !only(message, ['type', 'prepared']) || !isStudyQuizQuestion(message.prepared)
+            : !only(message, ['type', 'prepared', 'source']) || !['prefer-bank', 'bank', 'ai'].includes(String(message.source)))) {
         send({ type: 'error', error: '题目数据无效、图片不完整或超出大小限制，未请求题库或模型。' }); return;
       }
       const prepared = message.prepared;
@@ -199,15 +219,16 @@ export function installQuestionGenerationBroker(): void {
       void (async () => {
         try {
           if (activeTabs.has(tabId)) throw new QuestionGenerationError('当前标签页已有答题请求，请暂停后重试。');
-          activeTabs.set(tabId, abort); heartbeat();
-          const result = await resolveQuestionAnswer(prepared, source, abort.signal,
-            text => send({ type: 'progress', text }), text => send({ type: 'status', text }));
+          activeTabs.set(tabId, { abort, videoQuiz }); heartbeat();
+          const onStatus = (text: string) => send({ type: 'status', text });
+          const result = videoQuiz ? await generateAiQuestion(prepared, abort.signal, () => {}, onStatus, true)
+            : await resolveQuestionAnswer(prepared, source, abort.signal, text => send({ type: 'progress', text }), onStatus);
           send({ type: 'result', result });
         } catch (error) {
           send({ type: 'error', error: generationErrorMessage(error) });
         } finally {
           clearHeartbeat();
-          if (activeTabs.get(tabId) === abort) activeTabs.delete(tabId);
+          if (activeTabs.get(tabId)?.abort === abort) activeTabs.delete(tabId);
         }
       })();
     });

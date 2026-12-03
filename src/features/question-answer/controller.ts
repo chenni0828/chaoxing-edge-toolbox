@@ -7,7 +7,7 @@ import {
   createReviewQuestion, isCompleteApplicableAnswer, sameApplicableAnswer,
   type QuestionReviewRequest, type QuestionReviewResult,
 } from './review';
-import type { PacingWait } from '../answer-pacing/scheduler';
+import { abortableDelay, type PacingWait } from '../answer-pacing/scheduler';
 import type {
   AnswerControlSnapshot, AnswerPageCommand, AnswerPaper, AnswerResult, AnswerRow, AnswerSourceMode, AnswerSourcesStatus, ApplicableAnswer, CompletionPolicy,
   ImportedAnswer, PreparedQuestion, QuestionAnswerController, QuestionAnswerState, QuestionTarget,
@@ -24,13 +24,15 @@ interface Dependencies {
   watchInterval?: number;
 }
 export interface ChapterAnswerController extends QuestionAnswerController {
-  runChapter(target: StudyTarget, signal: AbortSignal, policy: CompletionPolicy): Promise<ChapterTestOutcome>;
+  runChapter(target: StudyTarget, signal: AbortSignal, policy: CompletionPolicy, readyDeadline?: number): Promise<ChapterTestOutcome>;
 }
 interface Run {
   abort: AbortController; chapter?: StudyTarget; policy?: CompletionPolicy; onlyId?: string; replace?: boolean;
   checkedVersions?: Map<string, string>;
   source?: AnswerSourceMode;
   invalidated?: boolean;
+  chapterReadyDeadline?: number;
+  chapterDiscoveryRevision?: number;
   imported?: Map<string, ImportedAnswer>;
   importSource?: 'import' | 'local-bank';
   kind?: 'answer' | 'review';
@@ -38,6 +40,7 @@ interface Run {
 const identity = (target: QuestionTarget) => ({ documentKey: target.documentKey, scopeKey: target.scopeKey, key: target.question.key, fingerprint: target.question.fingerprint });
 const rowId = (target: QuestionTarget) => `${target.frameId}:${target.documentId ?? ''}:${target.documentKey}:${target.scopeKey}:${target.question.key}`;
 const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
+class ChapterTestFrameChanged extends Error {}
 
 /** The top page owns one serial queue shared by manual actions and chapter learning. */
 export function createQuestionAnswerController(deps: Dependencies): ChapterAnswerController {
@@ -407,6 +410,48 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     }
   }
 
+  async function inspectScope(current: Run): Promise<AnswerFrameSnapshot[]> {
+    const chapter = current.chapter;
+    if (!chapter) {
+      const frames = await deps.runtime.scan(current.abort.signal);
+      check(current);
+      return frames.filter(frame => frame.snapshot.scene !== 'unsupported');
+    }
+
+    const deadline = current.chapterReadyDeadline ?? Date.now() + 30000;
+    const timeout = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+    const signal = AbortSignal.any([current.abort.signal, timeout]);
+    let waitMessage = '章节测验框架尚未就绪，请等页面加载后再继续。';
+    try {
+      while (Date.now() < deadline) {
+        const revision = current.chapterDiscoveryRevision;
+        const frames = await deps.runtime.scan(signal);
+        check(current);
+        signal.throwIfAborted();
+        if (current.chapterDiscoveryRevision === revision) {
+          const target = frames.find(frame => frame.frameId === chapter.frameId);
+          if (target && target.documentId !== chapter.documentId) throw new ChapterTestFrameChanged('章节测验框架已更换，请重新扫描。');
+          if (target?.snapshot.scene === 'chapter-test') {
+            const { complete, questions } = target.snapshot;
+            if (complete) return [target];
+            const loading = questions.some(question => (!question.stem && !question.images.length && !question.options.length
+              && !question.fields.length && !question.children.length && !question.program)
+              || question.reason === '编程编辑器尚未就绪，请稍候重新读取。'
+              || (question.textRecognition?.status === 'pending' && question.reason === '正在准备本页加密文字，请稍候重新读取。'));
+            if (questions.length > 0 && !loading) return [target];
+            waitMessage = '章节测验题目尚未加载完成，请等题目显示后再继续。';
+          }
+        }
+        if (state.message !== '正在等待章节测验题目加载…') emit({ message: '正在等待章节测验题目加载…' });
+        await abortableDelay(Math.min(300, Math.max(0, deadline - Date.now())), signal);
+      }
+    } catch (error) {
+      check(current);
+      if (!timeout.aborted) throw error;
+    }
+    throw new Error(waitMessage);
+  }
+
   async function execute(current: Run): Promise<ChapterTestOutcome | undefined> {
     if (run) throw new Error('当前已有答题任务，请先暂停。');
     if (state.sourceSaving) throw new Error('正在保存答题来源，请稍后继续。');
@@ -415,6 +460,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     previewRequested = false;
     run = current;
     current.checkedVersions = new Map();
+    if (current.chapter) current.chapterDiscoveryRevision = 0;
     emit({
       running: true, reviewing: false, previewing: false, followProgress: true, completion: undefined,
       phase: 'scanning', message: '正在读取当前页面各题目框架…', reviewProgress: undefined, reviewError: undefined,
@@ -424,10 +470,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       // Let earlier transport reads (including their timeout cleanup) settle before any answer work.
       await previewTask;
       check(current);
-      const frames = await deps.runtime.scan(current.abort.signal);
+      const scope = await inspectScope(current);
+      current.chapterDiscoveryRevision = undefined;
       check(current);
-      const scope = frames.filter(frame => frame.snapshot.scene !== 'unsupported'
-        && (!current.chapter || (frame.frameId === current.chapter.frameId && frame.documentId === current.chapter.documentId && frame.snapshot.scene === 'chapter-test')));
       const previous = new Map(state.rows.map(row => [row.id, row]));
       const allRows = publishScope(scope);
       if (current.imported) {
@@ -517,6 +562,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (draftSaveUnconfirmed || state.completion === 'submitting') emit({ completion: 'unconfirmed' });
       if (activeId) updateRow(activeId, { phase: current.abort.signal.aborted && message === '答题已暂停。' ? 'pending' : 'error', message });
       emit({ phase: current.abort.signal.aborted ? 'paused' : 'error', message });
+      if (error instanceof ChapterTestFrameChanged) return { status: 'attention', message, frameChangedBeforeAnswer: true };
       if (current.chapter) return draftSaveUnconfirmed
         ? { status: 'attention', message: '暂时保存结果未确认，请先核对平台草稿，再继续章节学习。', draftSaveUnconfirmed: true }
         : { status: 'attention', message };
@@ -552,6 +598,8 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     if (disposed) return;
     ++previewRevision;
     previewRequested = false;
+    // Mounting a late iframe or question invalidates only the current read-only probe.
+    if (run?.chapterDiscoveryRevision !== undefined) { run.chapterDiscoveryRevision += 1; return; }
     if (run) { run.invalidated = true; stop(); }
     emit({
       rows: state.rows.map(row => ({ ...row, readOnly: true, review: undefined })),
@@ -604,9 +652,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       else { ++previewRevision; previewRequested = false; emit({ previewing: false }); }
       if (!disposed && !state.sourceSaving) void refreshSources();
     },
-    async runChapter(target, signal, policy) {
+    async runChapter(target, signal, policy, readyDeadline = Date.now() + 30000) {
       if (run) return { status: 'attention', message: '答题面板已有任务，请结束后继续章节学习。' };
-      const current: Run = { abort: new AbortController(), chapter: target, policy };
+      const current: Run = { abort: new AbortController(), chapter: target, policy, chapterReadyDeadline: readyDeadline };
       const abort = () => { current.abort.abort(); deps.runtime.cancel(); };
       if (signal.aborted) abort();
       signal.addEventListener('abort', abort, { once: true });

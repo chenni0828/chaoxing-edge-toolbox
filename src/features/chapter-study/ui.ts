@@ -1,6 +1,6 @@
 import type { WorkspaceContext, WorkspaceView } from '../workspace-registry';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
-import { answerSourceNotice } from '../question-answer/source-status';
+import { answerSourceNotice, planAnswerSource } from '../question-answer/source-status';
 import type { SettingsSection } from '../../platform/settings-navigation';
 import { STUDY_RATES, type StudyPhase, type StudyPreferences, type StudyTaskType } from './types';
 import { readNotificationSettings, subscribeNotificationSettings, writeNotificationSettings } from './notification-client';
@@ -41,7 +41,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       <p class="study-rate-warning" id="cx-study-rate-warning" role="status" aria-live="polite" aria-atomic="true" hidden></p>
       <p class="study-preference-feedback" role="status" aria-live="polite" hidden></p>
     </fieldset></details>
-    <div class="study-answer-source" hidden><label class="study-field" for="cx-study-answer-source"><span>答题来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label><p class="answer-config-status" role="status" aria-live="polite"></p><div class="study-actions"><button class="button" type="button" data-study-answer-settings="api">AI 设置</button><button class="button" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button" type="button" data-study-answer-settings="features">功能设置</button><button class="button" type="button" data-study-answer-recheck hidden>重新检查</button></div></div>
+    <div class="study-answer-source" hidden><label class="study-field" for="cx-study-answer-source"><span>章节测验来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label><p class="answer-config-status" role="status" aria-live="polite"></p><div class="study-actions"><button class="button" type="button" data-study-answer-settings="api">AI 设置</button><button class="button" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button" type="button" data-study-answer-settings="features">功能设置</button><button class="button" type="button" data-study-answer-recheck hidden>重新检查</button></div></div>
     <div class="study-progress">
       <p class="study-chapter"></p><p class="study-task"></p>
       <p class="study-message" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -56,7 +56,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       <p class="study-field-help" id="cx-study-chapter-answer-help">启动章节学习后按所选来源答题；保存成功后继续。暂时保存不代表已提交。</p>
       <div class="study-preference-grid">
         <label class="study-field" for="cx-study-start-mode"><span>学习起点</span><select id="cx-study-start-mode"><option value="first-unfinished">首个未完成任务点</option><option value="current-forward">从当前章节向后</option></select></label>
-        <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机作答</option><option value="answer">使用题库或 AI，未获答时随机</option><option value="ignore">忽略</option></select></label>
+        <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机答题</option><option value="answer">AI 答题，答错后随机</option><option value="ignore">忽略</option></select></label>
       </div>
       <p class="study-field-help" id="cx-study-quiz-help">视频内题目设置从下一个视频生效。</p>
       <div class="study-notifications"><label class="switch-label"><span>需要处理时通知我</span><input type="checkbox" role="switch" class="switch" data-study-notifications aria-label="需要处理时通知我" aria-describedby="cx-study-notification-help" disabled></label><button class="button" type="button" data-study-notification-settings>通知设置</button></div>
@@ -91,9 +91,11 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   const chapterAnswer = element<HTMLInputElement>('[data-study-chapter-answer]');
   const chapterAnswerFinish = element<HTMLSelectElement>('#cx-study-chapter-answer-finish');
   const answerSources = element<HTMLElement>('.study-answer-source');
+  const answerSourceLabel = element<HTMLLabelElement>('[for="cx-study-answer-source"]');
   const answerSource = element<HTMLSelectElement>('#cx-study-answer-source');
   const answerSourcesMessage = element<HTMLElement>('.study-answer-source p');
   const answerSourcesActions = element<HTMLElement>('.study-answer-source .study-actions');
+  const bankSettings = element<HTMLButtonElement>('[data-study-answer-settings="question-bank"]');
   const answerRecheck = element<HTMLButtonElement>('[data-study-answer-recheck]');
   const notificationToggle = element<HTMLInputElement>('[data-study-notifications]');
   const notificationHelp = element<HTMLElement>('#cx-study-notification-help');
@@ -172,16 +174,29 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     const answerVideoQuiz = selectedPreferences.videoQuiz === 'answer';
     answerSources.hidden = quiz || !enabled || (!chapterAnswer.checked && !answerVideoQuiz) || !answerState;
     if (answerState && settings) {
+      answerSourceLabel.hidden = !chapterAnswer.checked;
+      bankSettings.hidden = !chapterAnswer.checked;
       answerSource.value = answerState.source ?? '';
       answerSource.disabled = !enabled || saving || answerState.running || Boolean(answerState.sourceSaving);
-      const notice = answerSourceNotice(answerState);
       const answerEnabled = isFeatureEnabled(settings, 'question-answer');
-      const ready = answerEnabled && Boolean(notice.first);
+      const chapterSource = answerSourceNotice(answerState);
+      const videoSource = answerState.sources && planAnswerSource('ai', answerState.sources);
+      const chapterReady = answerEnabled && Boolean(chapterSource.first);
+      const videoReady = answerEnabled && Boolean(videoSource?.first);
+      const ready = (!chapterAnswer.checked || chapterReady) && (!answerVideoQuiz || videoReady);
       if (ready && answerSources.parentElement !== moreContent) moreContent.append(answerSources);
       else if (!ready && answerSources.parentElement !== root) root.insertBefore(answerSources, studyProgress);
-      answerSourcesMessage.textContent = (answerEnabled ? notice.message : '批量答题功能已关闭，请在功能设置中开启。')
-        + (!ready && answerVideoQuiz ? '视频内题目将随机作答。' : '')
-        + (!ready && chapterAnswer.checked ? '遇到未完成的章节测验时将暂停。' : '');
+      const messages: string[] = [];
+      if (!answerEnabled) messages.push('批量答题功能已关闭，请在功能设置中开启。');
+      if (chapterAnswer.checked) {
+        if (answerEnabled) messages.push(chapterSource.message);
+        if (!chapterReady) messages.push('遇到未完成的章节测验时将暂停。');
+      }
+      if (answerVideoQuiz) {
+        if (answerEnabled && !videoReady) messages.push(videoSource?.message ?? answerState.sourcesError ?? '正在检查 AI 配置…');
+        messages.push(videoReady ? '视频内题目将优先使用 AI 答题。' : '视频内题目将随机答题。');
+      }
+      answerSourcesMessage.textContent = messages.join(' ');
       answerSourcesMessage.dataset.kind = ready ? 'info' : 'warning';
       answerSourcesActions.hidden = ready;
       answerRecheck.hidden = !answerState.sourcesError;

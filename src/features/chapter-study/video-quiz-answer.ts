@@ -1,37 +1,30 @@
 import { abortableDelay, type PacingWait } from '../answer-pacing/scheduler';
-import { AnswerConnectionError, generateQuestionAnswer, getAnswerSourcesStatus } from '../question-answer/client';
-import { planAnswerSource } from '../question-answer/source-status';
+import { generateVideoQuizAnswer } from '../question-answer/client';
 import type { ApplicableAnswer, PreparedQuestion } from '../question-answer/types';
 import type { StudyQuizEvent, StudyQuizReply } from './types';
 
-const cancelled = () => new DOMException('视频题请求已取消。', 'AbortError');
 export type ResolveVideoQuiz = (prepared: PreparedQuestion, signal: AbortSignal, onStatus: (message: string) => void) => Promise<ApplicableAnswer | undefined>;
 
 /** This resolver is installed in the top isolated document only. Secrets and provider pacing stay in the existing generation broker. */
 export function createVideoQuizResolver(enabled: () => boolean, waitBeforeFill: PacingWait): ResolveVideoQuiz {
   return async (prepared, signal, onStatus) => {
     const started = Date.now();
-    const sources = await getAnswerSourcesStatus();
-    signal.throwIfAborted();
-    const selection = sources.selection;
     let answer: ApplicableAnswer | undefined;
-    if (enabled() && selection && planAnswerSource(selection, sources).first) {
+    signal.throwIfAborted();
+    if (enabled()) {
       try {
-        // Streamed model tokens are not progress messages for the player.
-        const result = await generateQuestionAnswer(prepared, selection, signal, () => {}, onStatus);
+        const result = await generateVideoQuizAnswer(prepared, signal, onStatus);
         if (result.status === 'answer') answer = result.answer;
-      } catch (error) {
-        if (signal.aborted || error instanceof AnswerConnectionError || (error instanceof Error && error.name === 'AbortError')) throw cancelled();
-        // The provider could not supply an answer. The selected video strategy can still use its random fallback.
+      } catch {
+        signal.throwIfAborted();
+        // The current quiz can continue with its random fallback after a provider failure.
       }
     }
     signal.throwIfAborted();
-    if (!answer) onStatus('未获得可用答案，将使用随机选项。');
+    if (!answer) onStatus('未获得可用的 AI 答案，将随机答题。');
     await waitBeforeFill(started, signal, onStatus);
-    const latest = await getAnswerSourcesStatus();
     signal.throwIfAborted();
-    if (latest.selection !== selection || latest.bank.authorized !== sources.bank.authorized || latest.ai.authorized !== sources.ai.authorized) throw cancelled();
-    return answer;
+    return enabled() ? answer : undefined;
   };
 }
 
@@ -74,10 +67,10 @@ export function createVideoQuizSession(
   const response = (event: QuizRequest) => ({
     action: 'quiz-reply' as const, runId: event.runId, documentKey: event.documentKey, taskKey: event.taskKey, quizId: event.quizId,
   });
-  function invalidate(): void {
+  function invalidate(decision: 'random' | 'cancel' = 'random'): void {
     if (!active) return;
     active.abort.abort();
-    active.reply = { ...response(active.event), decision: 'cancel' };
+    active.reply = { ...response(active.event), decision };
     void deliver(active);
   }
   return {
@@ -96,18 +89,17 @@ export function createVideoQuizSession(
       clear();
       const quiz: ActiveQuiz = { event, abort: new AbortController() };
       active = quiz;
-      if (!enabled()) { invalidate(); return; }
+      if (!enabled()) { invalidate('cancel'); return; }
       void (async () => {
         let answer: ApplicableAnswer | undefined;
         try {
           answer = await resolve?.(event.prepared, quiz.abort.signal, text => { if (current(quiz) && !quiz.abort.signal.aborted) onStatus(text); });
         } catch {
-          // Provider failures are handled by the resolver; reaching here means cancellation or lost extension state.
-          if (current(quiz) && !quiz.abort.signal.aborted) invalidate();
+          if (current(quiz) && !quiz.abort.signal.aborted) invalidate(enabled() ? 'random' : 'cancel');
           return;
         }
         if (!current(quiz) || quiz.abort.signal.aborted) return;
-        if (!enabled()) { invalidate(); return; }
+        if (!enabled()) { invalidate('cancel'); return; }
         quiz.reply = answer?.choices?.length ? { ...response(event), decision: 'answer', answer } : { ...response(event), decision: 'random' };
         await deliver(quiz);
       })();

@@ -3,6 +3,7 @@ import { bridgeMessage, type BridgeMessage, type PageBridge } from '../../shared
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import { isStudyId, isStudyPageRequest, isStudyPageResult, isStudyPreferences, isStudyProgress, progressMatches, STUDY_CANCEL, STUDY_PORT, STUDY_WAKE } from './protocol';
 import type { StudyPageRequest, StudyPageResult, StudyRuntime, StudySession, StudyTaskProgress, StudyProgressReporter, StudyQuizEvent } from './types';
+import { readChapterPage } from './adapters/chapter';
 
 interface Pending { resolve(value: unknown): void; reject(error: Error): void; clean(): void; progress?: StudyProgressReporter }
 interface HubPending extends Pending { message: Record<string, unknown>; armTimeout(): void; pauseTimeout(): void }
@@ -240,15 +241,16 @@ export function createStudyFrameClient(bridge: PageBridge, getSettings: () => Se
   window.addEventListener('pagehide', onHide);
   window.addEventListener('pageshow', onShow);
 
+  const activeCard = () => {
+    const page = readChapterPage(document);
+    if (!page?.settled) throw new Error('当前章节卡片尚未就绪。');
+    return { chapterId: page.currentChapterId, cardIndex: page.activeCardIndex };
+  };
   const runtime: StudyRuntime = {
-    scan: signal => hubRequest('scan', {
-      chapterId: document.querySelector<HTMLInputElement>('#curChapterId')?.value
-        || document.querySelector('.posCatalog_active')?.id.replace(/^cur/, ''),
-    }, signal),
-    runTask: (target, runId, preferences, signal, progress) => hubRequest('run', {
+    scan: async signal => hubRequest('scan', activeCard(), signal),
+    runTask: async (target, runId, preferences, signal, progress) => hubRequest('run', {
       frameId: target.frameId, documentId: target.documentId,
-      chapterId: document.querySelector<HTMLInputElement>('#curChapterId')?.value
-        || document.querySelector('.posCatalog_active')?.id.replace(/^cur/, ''),
+      ...activeCard(),
       request: { action: 'run', runId, taskKey: target.key, documentKey: target.documentKey, preferences },
     }, signal, progress),
     replyVideoQuiz: (target, request, signal) => hubRequest('quiz-reply', {
