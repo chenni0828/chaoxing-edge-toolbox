@@ -82,8 +82,8 @@ function choices(value: unknown, options: QuestionOption[], multiple: boolean, j
 }
 
 /** Normalize only unambiguous answers. Similarity scores are never enough to fill a page. */
-export function normalizeAnswer(question: QuestionSnapshot, raw: unknown): ApplicableAnswer | undefined {
-  if (!question.supported || question.kind === 'unsupported' || question.textRecognition?.status === 'pending') return undefined;
+export function normalizeAnswer(question: QuestionSnapshot, raw: unknown, force = false): ApplicableAnswer | undefined {
+  if ((!question.supported && !(force && question.forceWritable)) || question.kind === 'unsupported' || question.textRecognition?.status === 'pending') return undefined;
   let value = raw;
   if (typeof value === 'string') {
     const text = value.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
@@ -91,7 +91,7 @@ export function normalizeAnswer(question: QuestionSnapshot, raw: unknown): Appli
   }
   const object = record(value);
   if (object && 'answer' in object && !('choices' in object || 'texts' in object || 'matches' in object || 'children' in object)) {
-    return Object.keys(object).length === 1 ? normalizeAnswer(question, object.answer) : undefined;
+    return Object.keys(object).length === 1 ? normalizeAnswer(question, object.answer, force) : undefined;
   }
   if (object) {
     const expected = ['single', 'multiple', 'judgement'].includes(question.kind) ? 'choices'

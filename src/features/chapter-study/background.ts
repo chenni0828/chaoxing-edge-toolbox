@@ -124,13 +124,18 @@ export function installStudyBroker(): void {
     const cards = scoped.filter(({ peer }) => peer.frameId !== 0 && sameCard(peer.card, card));
     if (cards.length !== 1) return { targets, cardReady: false, warnings: [], unmatchedJobIds: [] };
     const { snapshot: activeCard } = cards[0];
+    const unscoped = live.filter(({ snapshot }) => snapshot.cardIndex === undefined
+      && (snapshot.chapterId === undefined || snapshot.chapterId === card.chapterId));
     const finished = new Set(scoped.flatMap(({ snapshot }) => snapshot.finishedJobIds ?? []));
+    const inventory = new Set(activeCard.attachmentJobIds);
+    for (const { peer, snapshot } of unscoped) {
+      if (peer.frameId === 0) continue;
+      for (const job of snapshot.finishedJobIds ?? []) if (inventory.has(job)) finished.add(job);
+    }
     const allowedJobs = new Set(activeCard.attachmentJobIds?.filter(jobId => !finished.has(jobId)));
     const seen = new Set<string>();
     const matchedJobs = new Set<string>();
     const warnings = new Set<string>();
-    const unscoped = live.filter(({ snapshot }) => snapshot.cardIndex === undefined
-      && (snapshot.chapterId === undefined || snapshot.chapterId === card.chapterId));
     for (const { peer: source, snapshot } of [...scoped, ...unscoped]) {
       const confirmedScope = sameCard(snapshot, card);
       if (confirmedScope && snapshot.warning) warnings.add(snapshot.warning);
@@ -146,6 +151,7 @@ export function installStudyBroker(): void {
       }
     }
     return { targets, cardReady: activeCard.cardReady, warnings: [...warnings],
+      ...(finished.size ? { finishedJobIds: [...finished] } : {}),
       ...(activeCard.attachmentInventoryReady ? { pendingJobIds: [...allowedJobs] } : {}),
       unmatchedJobIds: [...allowedJobs].filter(jobId => !matchedJobs.has(jobId)) };
   };

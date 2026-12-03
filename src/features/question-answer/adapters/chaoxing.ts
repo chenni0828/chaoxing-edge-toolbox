@@ -6,7 +6,7 @@ import { disabled, imageAddress, isPageVisible, normalizeText, signature, visibl
 } from './shared';
 
 const documents = new WeakMap<Document, string>();
-const excludedAreas = 'script,style,noscript,iframe,textarea,input,select,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
+const excludedAreas = 'script,style,noscript,iframe,textarea,input,select,[contenteditable],[role=textbox],.edui-editor,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
 const excluded = `${excludedAreas},button`;
 const choiceRows = 'li,.answer_item,.answerItem';
 const choiceLabel = '.before,.answerTag,.option-letter';
@@ -124,12 +124,16 @@ function editors(win: Window): AnswerEditor[] {
   const value = (win as Window & { UE?: { instants?: Record<string, AnswerEditor> } }).UE?.instants;
   return value && typeof value === 'object' ? Object.values(value) : [];
 }
-function textControls(win: Window, root: HTMLElement, chapter: boolean): TextControl[] {
+function textControls(win: Window, root: HTMLElement, chapter: boolean, anywhere = false): TextControl[] {
   const hosts = chapter ? ['ul'] : ['.textDIV', '.eidtDiv'];
   const selector = hosts.flatMap(host => [`${host} textarea`, `${host} input[type=text]`, `${host} input:not([type])`]).join(',');
-  const nodes = Array.from(root.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>(selector))
-    .filter(element => !/^(?:questionIds?|workAnswerId|workId|paperId|jobid|type\d*|answertype.*)$/i.test(element.name || element.id));
+  const nodes = Array.from(root.querySelectorAll<HTMLElement>(anywhere
+    ? 'textarea,input[type=text],input[type=number],input[type=search],input[type=email],input[type=url],input[type=tel],input:not([type]),[contenteditable=true],[contenteditable=""],[contenteditable=plaintext-only]' : selector))
+    .filter(element => !/^(?:questionIds?|workAnswerId|workId|paperId|jobid|type\d*|answertype.*)$/i.test(element.getAttribute('name') || element.id)
+      && (!anywhere || !element.closest('.Zy_TItle,.analysis,[data-cx-toolbox]')));
   return nodes.map((element, index) => {
+    const id = `field-${index + 1}`;
+    if (element.hasAttribute('contenteditable') && !element.matches('textarea,input')) return { id, element, editable: true, waiting: false };
     const host = element.closest('.textDIV,.eidtDiv') ?? element.parentElement!;
     const candidates = editors(win).filter(editor => editor?.iframe && root.contains(editor.iframe)
       && (host.contains(editor.iframe) || Boolean(editor.container?.contains(element))));
@@ -137,12 +141,12 @@ function textControls(win: Window, root: HTMLElement, chapter: boolean): TextCon
     const waiting = candidates.length > 1 || Boolean(host.querySelector('iframe')) && !editor
       || Boolean(editor && (!editor.isReady || !editor.body || editor.iframe?.contentDocument?.body !== editor.body
         || typeof editor.getContent !== 'function' || typeof editor.setContent !== 'function' || typeof editor.fireEvent !== 'function'));
-    return { id: `field-${index + 1}`, element, editor, waiting };
+    return { id, element: element as HTMLTextAreaElement | HTMLInputElement, editor, waiting };
   });
 }
-function matchControls(root: HTMLElement, chapter: boolean, images: string[], reads: TextReads): MatchControl[] {
+function matchControls(root: HTMLElement, chapter: boolean, images: string[], reads: TextReads, anywhere = false): MatchControl[] {
   if (chapter) {
-    return Array.from(root.querySelectorAll<HTMLSelectElement>('.thirdUlList select.dept_select')).map((element, index) => ({
+    return Array.from(root.querySelectorAll<HTMLSelectElement>(anywhere ? 'select:not([multiple])' : '.thirdUlList select.dept_select')).map((element, index) => ({
       id: `field-${index + 1}`, element,
       options: Array.from(element.options).filter(option => option.value && !option.disabled).map((option, i) => ({
         option: { id: `match-${i + 1}`, label: option.value, text: questionText(option, images, false, reads) }, value: option.value, element: option,
@@ -223,11 +227,23 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
   const typeNodes = Array.from(root.querySelectorAll<HTMLInputElement>('input[id^=answertype],input[name^=type]'));
   const codes = [...new Set(typeNodes.map(node => node.value).filter(value => /^\d+$/.test(value)))];
   let kind = codes.length === 1 ? kindFor(Number(codes[0])) : 'unsupported';
-  if (chapter && (kind === 'fill' || kind === 'reader')) kind = 'unsupported';
+  const unknownType = chapter && (kind === 'unsupported' || kind === 'fill' || kind === 'reader');
+  const inputs = chapter ? Array.from(root.querySelectorAll<HTMLInputElement>(choiceInputs)) : [];
+  const plainFields = chapter && (unknownType || kind === 'completion') ? textControls(win, root, true, true) : [];
+  const selects = chapter ? root.querySelectorAll('select') : [];
+  const specialized = root.querySelector('.CodeMirror,.ace_editor,.monaco-editor,.codeEditWrap,.proceduralQue');
+  if (chapter && kind === 'unsupported' && !specialized) {
+    if (inputs.length >= 2 && !plainFields.length && !selects.length && (inputs[0].type === 'checkbox' || inputs[0].name)
+      && inputs.every(input => input.type === inputs[0].type && input.name === inputs[0].name)) {
+      kind = inputs[0].type === 'checkbox' ? 'multiple' : 'single';
+    } else if (plainFields.length && !inputs.length && !selects.length) kind = 'completion';
+    else if (selects.length && !inputs.length && !plainFields.length) kind = 'line';
+  }
   const title = chapter ? root.querySelector('.Zy_TItle .clearfix') ?? root.querySelector('.Zy_TItle')
     : root.querySelector('.splitS-left .mark_name,.mark_name');
   const number = /^\s*(\d+)[.．、)）]?/.exec(title?.textContent ?? '')?.[1] ?? String(index + 1);
   let stem = title ? questionText(title, images, false, reads).replace(/^\s*\d+[.．、)）]\s*/, '').replace(/^\s*[(（【][^\n)）】]*(?:题|名词解释|完形填空|阅读理解)[^\n)）】]*[)）】]\s*/, '').trim() : '';
+  if (!stem && chapter) stem = questionText(root, images, true, reads);
   if (kind === 'line') {
     const columns = root.querySelectorAll('.firstUlList,.secondUlList,.line_wid_half.fl,.line_wid_half.fr');
     stem += Array.from(columns, node => `\n${questionText(node, images, false, reads)}`).join('');
@@ -239,13 +255,21 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     : Array.from(root.querySelectorAll<HTMLElement>('.answerBg .answer_p'));
   const isChoice = ['single', 'multiple', 'judgement'].includes(kind);
   const remainingImages = isChoice && !chapter ? examChoiceImages(root, choiceNodes) : undefined;
-  const choices = isChoice ? makeChoices(choiceNodes, root, images, false, reads, remainingImages) : [];
-  const texts = kind === 'completion' ? textControls(win, root, chapter) : [];
-  const matches = kind === 'line' ? matchControls(root, chapter, images, reads) : [];
+  let choices = isChoice || unknownType ? makeChoices(choiceNodes, root, images, false, reads, remainingImages) : [];
+  if (chapter && inputs.length && inputs.some(input => !choices.some(choice => choice.input === input))) {
+    choices = inputs.map((input, i) => {
+      const node = input.labels?.[0] ?? input.closest('li') ?? input;
+      const label = String.fromCharCode(65 + i);
+      return { input, element: input, state: node, option: { id: `option-${i + 1}`, label,
+        text: questionText(node, images, false, reads) || input.getAttribute('aria-label') || '' } };
+    });
+  }
+  const texts = kind === 'completion' ? (chapter ? plainFields : textControls(win, root, false)) : [];
+  const matches = kind === 'line' ? matchControls(root, chapter, images, reads, unknownType) : [];
   const children = ['reader', 'fill'].includes(kind) ? Array.from(root.querySelectorAll<HTMLElement>(kind === 'reader' ? '.reading_answer' : '.filling_answer')).map((child, i) => ({
     id: `child-${i + 1}`, stem: questionText(child, images, true, reads), choices: makeChoices(Array.from(child.querySelectorAll<HTMLElement>('span.saveSingleSelect[data]')), child, images, true, reads),
   })) : [];
-  let reason = !sourceId ? '题目缺少稳定标识。' : !stem ? '未识别到完整题干。' : kind === 'unsupported' ? '暂不支持此题型，请手动作答。' : '';
+  let reason = !sourceId ? '题目缺少稳定标识。' : !stem ? '未识别到完整题干。' : unknownType || kind === 'unsupported' ? '暂不支持此题型。' : '';
   const textReads = [...reads.values()];
   const unresolved = textReads.flatMap(read => read.unresolved);
   const unresolvedCount = unresolved.reduce((sum, item) => sum + item.count, 0);
@@ -274,6 +298,20 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
       unresolvedCount, unresolved,
     } } : {}),
   };
+  if (chapter && reason && sourceId && !pending && !specialized) {
+    const mapped = isChoice ? choices.length >= 2 && (!unknownType || inputs.length === choices.length)
+      : kind === 'completion' ? texts.length > 0 && texts.every(field => !field.waiting)
+      : kind === 'line' ? matches.length > 0 && matches.length === selects.length && matches.every(field => field.options.length > 0)
+      : (kind === 'reader' || kind === 'fill') && children.length > 0 && children.every(child => child.choices.length >= 2);
+    // Every answer control must be accounted for before an inferred answer can count toward submission.
+    const controls = root.querySelectorAll('textarea,select,input:not([type=hidden],[type=button],[type=submit],[type=reset]),iframe,[contenteditable]:not([contenteditable=false]),[role=radio],[role=checkbox],[role=textbox],canvas');
+    const unmapped = Array.from(controls).some(node =>
+      !texts.some(field => field.element === node || field.editor?.iframe === node || field.editor?.body === node)
+      && !choices.some(choice => choice.input === node || choice.element === node)
+      && !matches.some(field => field.element === node)
+      && !children.some(child => child.choices.some(choice => choice.element === node || choice.input === node)));
+    if (mapped && !unmapped) snapshot.forceWritable = true;
+  }
   // Include original question-only text so different undecoded codes cannot share a placeholder identity.
   snapshot.fingerprint = signature(JSON.stringify([snapshot.kind, snapshot.stem, snapshot.options, snapshot.fields, snapshot.children, snapshot.images, snapshot.program, snapshot.reason,
     signature(JSON.stringify(textReads.map(read => read.original)))]));
@@ -286,6 +324,7 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     || snapshot.children.some(child => child.stem.length > 16000 || child.options.some(option => option.text.length > 16000));
   if (imagePayloadInvalid || textPayloadInvalid) {
     snapshot.supported = false;
+    delete snapshot.forceWritable;
     snapshot.reason = '题目内容或图片超过处理上限，请手动处理。';
     if (imagePayloadInvalid) snapshot.images = [];
     snapshot.stem = snapshot.stem.slice(0, 32000);
@@ -332,7 +371,7 @@ function chapterFormCensus(doc: Document, entries: QuestionEntry[]): boolean {
   if (!sections.length) return false;
   let counted = 0;
   for (const [index, heading] of sections.entries()) {
-    const match = /(?:单选题|多选题|填空题|判断题)\s*[（(]共\s*(\d+)\s*题[）)]/.exec(normalizeText(heading.textContent ?? ''));
+    const match = /[（(]共\s*(\d+)\s*题[）)]/.exec(normalizeText(heading.textContent ?? ''));
     if (!match) return false;
     const group = wrappers.filter(wrapper => Boolean(heading.compareDocumentPosition(wrapper) & 4)
       && (!sections[index + 1] || Boolean(wrapper.compareDocumentPosition(sections[index + 1]) & 4)));
@@ -394,7 +433,9 @@ export function inspectQuestionPage(win: Window): PageInspection {
     .filter(root => visible(root) && !root.closest('[data-cx-toolbox],#cx-toolbox-root') && !root.parentElement?.closest(chapter ? '.TiMu' : '.questionLi'));
   const entries = roots.map((root, index) => entryFor(win, root, index, chapter));
   for (const entry of entries) {
-    if (entries.filter(other => other.snapshot.key === entry.snapshot.key).length !== 1) { entry.snapshot.supported = false; entry.snapshot.reason = '题目标识重复，无法安全定位。'; }
+    if (entries.filter(other => other.snapshot.key === entry.snapshot.key).length !== 1) {
+      entry.snapshot.supported = false; delete entry.snapshot.forceWritable; entry.snapshot.reason = '题目标识重复，无法安全定位。';
+    }
   }
   // A visible DOM count alone is not a paper census. Only known full-paper declarations qualify.
   const censusValues = Array.from(doc.querySelectorAll<HTMLInputElement>('input#questionIds,input[name=questionIds]')).map(node => node.value.trim());
@@ -410,8 +451,14 @@ export function inspectQuestionPage(win: Window): PageInspection {
     || (chapter && !censusValues.length && chapterFormCensus(doc, entries))
     || (['homework', 'exam'].includes(scene) && homeworkExamCensus(doc, entries, paginated)));
   const complete = pageComplete(doc);
+  const loadingQuestions = chapter && !paginated && !allLoaded && (declared.length > entries.length
+    || Array.from(doc.querySelectorAll('.newTestCon .ceyan_name p span')).some(node => {
+      const total = /^题量\s*[:：]\s*(\d+)$/.exec(normalizeText(node.textContent ?? ''));
+      return total && Number(total[1]) > entries.length;
+    }));
   const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && entries.length > 0;
   return { entries, snapshot: { documentKey, scopeKey, scene, questions: entries.map(entry => entry.snapshot), complete, allLoaded,
+    ...(loadingQuestions ? { loadingQuestions: true } : {}),
     canSave: actionReady && Boolean(chapterAction(win, 'save')), canSubmit: actionReady && allLoaded && Boolean(chapterAction(win, 'submit')),
     ...(scene === 'unsupported' ? { reason: '当前框架不是受支持的章节测验、作业或考试题目页面。' } : !entries.length ? { reason: '题目尚未加载。' } : {}),
   } };

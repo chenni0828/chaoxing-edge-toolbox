@@ -40,6 +40,7 @@ export function isQuestionSnapshot(value: unknown): value is QuestionSnapshot {
   return object(value) && text(value.key) && text(value.fingerprint) && text(value.number)
     && ['single', 'multiple', 'judgement', 'completion', 'line', 'fill', 'reader', 'program', 'unsupported'].includes(String(value.kind))
     && text(value.stem, 32000) && typeof value.supported === 'boolean'
+    && (value.forceWritable === undefined || value.forceWritable === true)
     && (value.markdown === undefined || text(value.markdown, QUESTION_MARKDOWN_LIMIT))
     && (value.program === undefined || program(value.program))
     && (value.reason === undefined || text(value.reason, 1000)) && list(value.options, option)
@@ -62,6 +63,11 @@ export function isApplicableAnswer(value: unknown): value is ApplicableAnswer {
 export function isPreparedQuestion(value: unknown): value is PreparedQuestion {
   if (!object(value) || !isQuestionSnapshot(value.question) || !text(value.suggestionTitle, 32000) || !text(value.suggestionOptions, 64000)) return false;
   if (!Array.isArray(value.images) || value.images.length > 16) return false;
+  if (value.omittedImages !== undefined && (!Array.isArray(value.omittedImages) || !value.omittedImages.length
+      || value.omittedImages.length + value.images.length !== value.question.images.length
+      || new Set(value.omittedImages).size !== value.omittedImages.length
+      || !value.omittedImages.every((n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 16)
+      || Math.max(...value.omittedImages) > value.question.images.length)) return false;
   let size = 0;
   return value.images.every(image => {
     if (!imageData(image)) return false;
@@ -74,16 +80,26 @@ export function isQuestionPageSnapshot(value: unknown): value is QuestionPageSna
   return object(value) && text(value.documentKey) && text(value.scopeKey)
     && ['chapter-test', 'homework', 'exam', 'zjooc-test', 'unsupported'].includes(String(value.scene))
     && list(value.questions, isQuestionSnapshot, 300) && typeof value.complete === 'boolean' && typeof value.allLoaded === 'boolean'
+    && (value.loadingQuestions === undefined || value.loadingQuestions === true)
     && typeof value.canSave === 'boolean' && typeof value.canSubmit === 'boolean';
+}
+
+export function isFinishStartedAt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
 export function isAnswerPageCommand(value: unknown): value is AnswerPageCommand {
   if (!object(value)) return false;
   if (value.action === 'inspect' || value.action === 'cancel') return true;
+  if (value.action === 'finish-feedback') return typeof value.token === 'string' && /^[\w-]{1,100}$/.test(value.token)
+    && (value.policy === 'save' || value.policy === 'submit')
+    && (value.phase === 'read' ? isFinishStartedAt(value.startedAt)
+      : (value.phase === 'watch' || value.phase === 'clear') && value.startedAt === undefined);
   if (!text(value.documentKey) || !text(value.scopeKey)) return false;
   if (value.action === 'finish') return ['save', 'submit'].includes(String(value.policy))
     && list(value.expected, item => object(item) && text(item.key) && text(item.fingerprint) && text(item.version, 200000), 300);
   if (!text(value.key) || !text(value.fingerprint)) return false;
+  if (value.force !== undefined && typeof value.force !== 'boolean') return false;
   if (value.action === 'read' || value.action === 'images') return true;
   return value.action === 'write' && text(value.expectedVersion, 200000) && typeof value.replace === 'boolean' && isApplicableAnswer(value.answer);
 }
@@ -94,7 +110,10 @@ export function isAnswerPageResult(value: unknown): value is AnswerPageResult {
     && (value.snapshot === undefined || isQuestionPageSnapshot(value.snapshot))
     && (value.prepared === undefined || isPreparedQuestion(value.prepared))
     && (value.outcome === undefined || value.outcome === 'saved' || value.outcome === 'submitted')
+    && (value.finishUnconfirmed === undefined || value.finishUnconfirmed === true && !value.ok)
+    && (value.confirmedAfterReload === undefined || value.confirmedAfterReload === true && value.ok && Boolean(value.outcome))
     && (value.control === undefined || (object(value.control) && typeof value.control.ready === 'boolean'
+      && (value.control.hasRichContent === undefined || typeof value.control.hasRichContent === 'boolean')
       && typeof value.control.hasContent === 'boolean' && typeof value.control.complete === 'boolean'
       && text(value.control.version, 200000) && isApplicableAnswer(value.control.answer)));
 }

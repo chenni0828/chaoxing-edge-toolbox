@@ -8,7 +8,7 @@ import { observeQuestionStructure } from './structure';
 import { isQuestionReviewResult, type QuestionReviewRequest, type QuestionReviewResult } from './review';
 import {
   ANSWER_FRAME_PORT, ANSWER_GENERATION_PORT, type AnswerPageCommand, type AnswerPageResult,
-  type AnswerResult, type AnswerSourceMode, type AnswerSourcesStatus, type PreparedQuestion, type QuestionTarget,
+  type AnswerGenerationMode, type AnswerResult, type AnswerSourceMode, type AnswerSourcesStatus, type PreparedQuestion, type QuestionTarget,
 } from './types';
 
 export const getAnswerSourcesStatus = (): Promise<AnswerSourcesStatus> => requestExtension('toolbox:question-answer:sources');
@@ -42,7 +42,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   let suspended = false;
   let reconnect: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<string, { resolve(value: unknown): void; reject(error: Error): void; cleanup(): void }>();
-  const pageOwners = new Map<string, chrome.runtime.Port>();
+  const pageOwners = new Map<string, { port: chrome.runtime.Port; action: AnswerPageCommand['action'] }>();
   const invalidations = new Set<() => void>();
   const cancelPage = () => {
     try { bridge.send(bridgeMessage({ kind: 'answer-command', requestId: crypto.randomUUID(), command: { action: 'cancel' } })); }
@@ -93,13 +93,15 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
         if (typeof value.error === 'string') item.reject(new Error(value.error)); else item.resolve(value.result);
       } else if (value.kind === 'page-request' && typeof value.id === 'string' && isAnswerPageCommand(value.command)) {
         const settings = getSettings();
-        if (!canUseQuestionAnswerOperation(settings, value.command.action)) {
-          send({ kind: 'page-result', id: value.id, result: { ok: false, error: value.command.action === 'inspect' || value.command.action === 'read'
+        const command = value.command;
+        const clearsWatch = command.action === 'finish-feedback' && command.phase === 'clear';
+        if (!clearsWatch && !canUseQuestionAnswerOperation(settings, command.action)) {
+          send({ kind: 'page-result', id: value.id, result: { ok: false, error: command.action === 'inspect' || command.action === 'read'
             ? '题目提取与批量答题均未启用，或设置尚未加载。' : '批量答题尚未启用或设置尚未加载。' } });
           return;
         }
-        pageOwners.set(value.id, current);
-        bridge.send(bridgeMessage({ kind: 'answer-command', requestId: value.id, command: value.command }));
+        pageOwners.set(value.id, { port: current, action: command.action });
+        bridge.send(bridgeMessage({ kind: 'answer-command', requestId: value.id, command }));
       }
     });
     current.onDisconnect.addListener(() => {
@@ -135,7 +137,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
       }
       const result = await call('page', { frameId: target.frameId, documentId: target.documentId, command }, signal);
       if (!isAnswerPageResult(result)) throw new Error('答题页面返回了无效结果。');
-      if (!result.ok) throw new Error(result.error || '题目页面操作失败。');
+      if (!result.ok && command.action !== 'finish') throw new Error(result.error || '题目页面操作失败。');
       return result;
     },
     cancel: cancelRemote,
@@ -164,10 +166,17 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   return {
     runtime,
     receive(message: BridgeMessage) {
-      if (message.kind !== 'answer-result') return;
+      if (message.kind !== 'answer-result' && message.kind !== 'answer-finish-started') return;
       const owner = pageOwners.get(message.requestId);
-      pageOwners.delete(message.requestId);
-      if (owner && owner === port) { try { owner.postMessage({ kind: 'page-result', id: message.requestId, result: message.result }); } catch { /* Disconnected. */ } }
+      if (!owner || owner.port !== port) return;
+      try {
+        if (message.kind === 'answer-result') {
+          pageOwners.delete(message.requestId);
+          owner.port.postMessage({ kind: 'page-result', id: message.requestId, result: message.result });
+        } else if (owner.action === 'finish') {
+          owner.port.postMessage({ kind: 'finish-started', id: message.requestId, startedAt: message.startedAt });
+        }
+      } catch { /* Disconnected. */ }
     },
     settingsChanged() { const settings = getSettings(); if (!settings || !isFeatureEnabled(settings, 'question-answer')) runtime.cancel(); },
     dispose() {
@@ -185,8 +194,8 @@ function generationQuestion(prepared: PreparedQuestion): PreparedQuestion {
   return { ...prepared, question };
 }
 
-export function generateQuestionAnswer(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void, onStatus: (text: string) => void = () => {}): Promise<AnswerResult> {
-  return generationPortRequest('generate', { prepared: generationQuestion(prepared), source }, signal, onProgress, onStatus)
+export function generateQuestionAnswer(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void, onStatus: (text: string) => void = () => {}, mode: AnswerGenerationMode = 'generate'): Promise<AnswerResult> {
+  return generationPortRequest(mode, { prepared: generationQuestion(prepared), source }, signal, onProgress, onStatus)
     .then(result => result as AnswerResult);
 }
 
@@ -207,7 +216,7 @@ export async function reviewQuestionAnswers(
 }
 
 function generationPortRequest(
-  type: 'generate' | 'generate-video-quiz' | 'review',
+  type: AnswerGenerationMode | 'generate-video-quiz' | 'review',
   payload: Record<string, unknown>,
   signal: AbortSignal,
   onProgress: (text: string) => void,

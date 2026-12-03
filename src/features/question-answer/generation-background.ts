@@ -15,7 +15,7 @@ import { isPreparedQuestion } from './protocol';
 import { generateQuestionReview, isQuestionReviewRequest, QuestionReviewError } from './review';
 import { readAnswerSourcesStatus } from './source-background';
 import { planAnswerSource } from './source-status';
-import { ANSWER_GENERATION_PORT, ANSWER_PREFERENCES_KEY, type AnswerResult, type AnswerSourceMode, type PreparedQuestion } from './types';
+import { ANSWER_GENERATION_PORT, ANSWER_PREFERENCES_KEY, type AnswerGenerationMode, type AnswerResult, type AnswerSourceMode, type PreparedQuestion } from './types';
 
 export { ANSWER_GENERATION_PORT } from './types';
 
@@ -36,17 +36,17 @@ export function generationErrorMessage(error: unknown): string {
 }
 
 /** Accept data only: no endpoint, token, request headers or arbitrary provider settings. */
-export function validatePreparedQuestion(value: unknown): value is PreparedQuestion {
-  if (!isPreparedQuestion(value) || !only(value, ['question', 'images', 'suggestionTitle', 'suggestionOptions'])) return false;
+export function validatePreparedQuestion(value: unknown, force = false): value is PreparedQuestion {
+  if (!isPreparedQuestion(value) || !only(value, ['question', 'images', 'suggestionTitle', 'suggestionOptions', ...(force ? ['omittedImages'] : [])])) return false;
   const question = value.question;
-  if (!question.supported || question.kind === 'unsupported' || !question.key || !question.fingerprint
+  if ((!force && (!question.supported || question.kind === 'unsupported')) || !question.key || !question.fingerprint
       || question.textRecognition?.status === 'pending'
-      || !only(question, ['key', 'fingerprint', 'number', 'kind', 'stem', 'options', 'fields', 'children', 'images', 'supported', 'reason', 'textRecognition', 'program'])) return false;
+      || !only(question, ['key', 'fingerprint', 'number', 'kind', 'stem', 'options', 'fields', 'children', 'images', 'supported', 'reason', 'textRecognition', 'program', 'forceWritable'])) return false;
   const optionValid = (option: object) => only(option, ['id', 'label', 'text']);
   if (!question.options.every(optionValid) || !question.fields.every(field => only(field, ['id', 'options']) && (!field.options || field.options.every(optionValid)))
       || !question.children.every(child => only(child, ['id', 'stem', 'options']) && child.options.every(optionValid))) return false;
-  if (question.images.length !== value.images.length || new Set(question.images).size !== question.images.length) return false;
-  if (!question.stem.trim() && !question.images.length) return false;
+  if (question.images.length !== value.images.length + (value.omittedImages?.length ?? 0) || new Set(question.images).size !== question.images.length) return false;
+  if (!question.stem.trim() && !question.images.length && !(force && question.options.length)) return false;
   if (!question.images.every(image => {
     // The shared question validator has already bounded and validated inline image bytes.
     if (image.startsWith('data:image/')) return true;
@@ -70,7 +70,7 @@ async function requireAnswerEnabled(ai = false, videoQuiz = false): Promise<void
 
 export async function resolveQuestionAnswer(
   prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void,
-  onStatus: (text: string) => void = onProgress,
+  onStatus: (text: string) => void = onProgress, mode: AnswerGenerationMode = 'generate',
 ): Promise<AnswerResult> {
   await requireAnswerEnabled();
   if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
@@ -78,15 +78,21 @@ export async function resolveQuestionAnswer(
   if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
   if (!sources.selection) throw new QuestionGenerationError('请先在答题面板选择答题来源；配置 API 不会自动选择 AI。');
   if (source !== sources.selection) throw new QuestionGenerationError('答题来源已更改，请确认当前选择后重新开始。');
+  if (mode === 'force-ai') {
+    if (source === 'bank') throw new QuestionGenerationError('仅言溪模式下请先切换到允许 AI 的答题来源。');
+    return generateAiQuestion(prepared, signal, onProgress, onStatus, false, true);
+  }
   const program = prepared.question.kind === 'program';
   if (program && source === 'bank') return {
     status: 'no-answer', source: 'bank', text: '', message: '程序题需要 AI 生成代码；请将答题来源切换为“仅 AI”或“言溪优先，AI 补充”。',
   };
   const incomplete = Boolean(prepared.question.textRecognition);
-  if (incomplete && source === 'bank') return {
+  const lookup = mode === 'bank-lookup';
+  if (incomplete && source === 'bank' && !lookup) return {
     status: 'no-answer', source: 'bank', text: '', message: '本题含未识别文字，未查询言溪题库；请切换为 AI 或“言溪优先，AI 补充”。',
   };
-  const plan = planAnswerSource(source, sources, incomplete, program);
+  const plan = planAnswerSource(source, sources, incomplete && !lookup, program);
+  if (lookup && plan.first !== 'bank') throw new QuestionGenerationError('当前来源不允许查询言溪题库，请核对设置。');
   if (!plan.first) throw new QuestionGenerationError(plan.message);
   if (plan.first === 'bank') {
     const config = await requireQuestionBankConfig().catch(() => { throw new QuestionGenerationError('言溪题库配置不可用，请在设置页检查 Token 和域名授权。'); });
@@ -94,10 +100,11 @@ export async function resolveQuestionAnswer(
     await waitForProvider('bank', signal, onStatus);
     if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
     onStatus('正在查询言溪题库…');
-    const result = await queryQuestionBank(config, prepared, signal);
+    const result = await queryQuestionBank(config, prepared, signal, lookup);
     if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
-    if (source === 'bank' || result.status === 'answer') return result;
+    if (lookup || source === 'bank' || result.status === 'answer') return result;
     if (!plan.fallback) return { ...result, message: `言溪未返回可应用答案，本题保留待处理。${plan.message}` };
+    if (prepared.images.length && !sources.ai.supportsImages) return { ...result, message: '言溪未命中，当前 AI 模型未启用图片输入。' };
     onStatus('言溪未返回可应用答案，正在准备 AI 补充…');
   } else if (source === 'prefer-bank') {
     onStatus(program ? '程序题将由 AI 生成代码…' : incomplete ? '本题含未识别文字，跳过言溪题库，正在使用 AI…' : '未配置言溪题库，正在使用 AI 答题…');
@@ -107,7 +114,7 @@ export async function resolveQuestionAnswer(
 
 async function generateAiQuestion(
   prepared: PreparedQuestion, signal: AbortSignal, onProgress: (text: string) => void,
-  onStatus: (text: string) => void, videoQuiz = false,
+  onStatus: (text: string) => void, videoQuiz = false, forceAi = false,
 ): Promise<AnswerResult> {
   await requireAnswerEnabled(true, videoQuiz);
   const config = await requireApiConfig().catch(() => { throw new QuestionGenerationError('AI 配置不可用，请在设置页检查接口、模型和域名授权。'); });
@@ -115,7 +122,7 @@ async function generateAiQuestion(
   await waitForProvider('ai', signal, onStatus);
   if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
   onStatus('正在请求 AI 答案…');
-  return generateQuestionAnswer(config, prepared, signal, onProgress);
+  return generateQuestionAnswer(config, prepared, signal, onProgress, forceAi);
 }
 
 export async function resolveQuestionReview(
@@ -206,9 +213,11 @@ export function installQuestionGenerationBroker(): void {
         return;
       }
       const videoQuiz = message.type === 'generate-video-quiz';
-      if (started || (message.type !== 'generate' && !videoQuiz)) return;
+      const bestEffort = message.type === 'force-ai' || message.type === 'bank-lookup';
+      if (started || (message.type !== 'generate' && !videoQuiz && !bestEffort)) return;
       started = true;
-      if (!validatePreparedQuestion(message.prepared)
+      if (!validatePreparedQuestion(message.prepared, bestEffort) || (bestEffort && !isSupportedContent(sender, 'chaoxing'))
+          || (message.type === 'bank-lookup' && message.prepared.omittedImages?.length)
           || (videoQuiz
             ? !isSupportedContent(sender, 'chaoxing') || !only(message, ['type', 'prepared']) || !isStudyQuizQuestion(message.prepared)
             : !only(message, ['type', 'prepared', 'source']) || !['prefer-bank', 'bank', 'ai'].includes(String(message.source)))) {
@@ -222,7 +231,7 @@ export function installQuestionGenerationBroker(): void {
           activeTabs.set(tabId, { abort, videoQuiz }); heartbeat();
           const onStatus = (text: string) => send({ type: 'status', text });
           const result = videoQuiz ? await generateAiQuestion(prepared, abort.signal, () => {}, onStatus, true)
-            : await resolveQuestionAnswer(prepared, source, abort.signal, text => send({ type: 'progress', text }), onStatus);
+            : await resolveQuestionAnswer(prepared, source, abort.signal, text => send({ type: 'progress', text }), onStatus, message.type as AnswerGenerationMode);
           send({ type: 'result', result });
         } catch (error) {
           send({ type: 'error', error: generationErrorMessage(error) });

@@ -17,7 +17,9 @@ function install(): void {
 
   const bridge = installMainBridge(window, (message) => {
     if (message.kind === 'answer-command') {
-      void handleAnswerPageCommand(window, message.command).then(result => {
+      void handleAnswerPageCommand(window, message.command, startedAt => {
+        bridge.send(bridgeMessage({ kind: 'answer-finish-started', requestId: message.requestId, startedAt }));
+      }).then(result => {
         bridge.send(bridgeMessage({ kind: 'answer-result', requestId: message.requestId, result }));
       }).catch(() => {
         bridge.send(bridgeMessage({ kind: 'answer-result', requestId: message.requestId, result: { ok: false, error: '题目页面操作失败，请暂停后重试。' } }));

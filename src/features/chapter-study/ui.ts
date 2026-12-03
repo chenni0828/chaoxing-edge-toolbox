@@ -10,7 +10,7 @@ import { createSceneToolsView } from '../page-tools/ui';
 
 const phaseLabels: Record<StudyPhase, string> = {
   disabled: '未启用', unsupported: '暂不支持', waiting: '等待页面', running: '学习中',
-  confirming: '确认完成', paused: '已暂停', complete: '学习结束', error: '需要处理',
+  confirming: '确认完成', 'draft-review': '查看草稿', paused: '已暂停', complete: '学习结束', error: '需要处理',
   verification: '等待验证', recovering: '正在恢复', 'manual-play': '等待手动播放', 'video-quiz': '视频答题',
 };
 
@@ -48,12 +48,14 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       <div class="study-progress-footer"><p class="study-count"></p><div class="study-actions"><button class="button primary" type="button" data-study-action="start">开始学习</button><button class="button" type="button" data-study-action="stop" hidden>暂停</button></div></div>
     </div>
     <div class="study-quiz-controls">
-      <label class="study-field" for="cx-study-chapter-answer-finish"><span>测验完成后</span><select id="cx-study-chapter-answer-finish" aria-describedby="cx-study-chapter-answer-help"><option value="save">暂时保存并继续（默认）</option><option value="submit">全部填好后提交并继续</option><option value="stay">停留检查</option></select></label>
+      <label class="study-field" for="cx-study-chapter-answer-finish"><span>测验完成后</span><select id="cx-study-chapter-answer-finish" aria-describedby="cx-study-chapter-answer-help cx-study-submit-reminder"><option value="save">暂时保存并继续（默认）</option><option value="submit">全部填好后提交并继续</option><option value="stay">停留检查</option></select></label>
+      <label class="switch-label"><span>跳过无法识别的题目</span><input type="checkbox" role="switch" class="switch" data-study-skip-unknown aria-describedby="cx-study-chapter-answer-help"></label>
+      <p class="study-quiz-reminder" id="cx-study-submit-reminder" role="note" hidden></p>
     </div>
     <div class="study-question-paper" hidden></div>
     <details class="study-more"><summary>更多设置</summary><div class="study-more-content">
       <label class="switch-label"><span>章节测验自动答题</span><input type="checkbox" role="switch" class="switch" data-study-chapter-answer aria-label="章节测验自动答题" aria-describedby="cx-study-chapter-answer-help"></label>
-      <p class="study-field-help" id="cx-study-chapter-answer-help">启动章节学习后按所选来源答题；保存成功后继续。暂时保存不代表已提交。</p>
+      <p class="study-field-help" id="cx-study-chapter-answer-help">开启跳过会保留难题供回访。关闭时按当前来源尽力补答，仍有空题就留页。停留检查由你决定何时保存或提交。</p>
       <div class="study-preference-grid">
         <label class="study-field" for="cx-study-start-mode"><span>学习起点</span><select id="cx-study-start-mode"><option value="first-unfinished">首个未完成任务点</option><option value="current-forward">从当前章节向后</option></select></label>
         <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机答题</option><option value="answer">AI 答题，答错后随机</option><option value="ignore">忽略</option></select></label>
@@ -90,6 +92,8 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   const autoResume = element<HTMLInputElement>('[data-study-auto-resume]');
   const chapterAnswer = element<HTMLInputElement>('[data-study-chapter-answer]');
   const chapterAnswerFinish = element<HTMLSelectElement>('#cx-study-chapter-answer-finish');
+  const chapterAnswerReminder = element<HTMLElement>('#cx-study-submit-reminder');
+  const skipUnknown = element<HTMLInputElement>('[data-study-skip-unknown]');
   const answerSources = element<HTMLElement>('.study-answer-source');
   const answerSourceLabel = element<HTMLLabelElement>('[for="cx-study-answer-source"]');
   const answerSource = element<HTMLSelectElement>('#cx-study-answer-source');
@@ -171,6 +175,10 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     chapterAnswerFinish.value = selectedPreferences.chapterAnswerFinish ?? 'save';
     chapterAnswerFinish.disabled = preferencesDisabled || state.running || !chapterAnswer.checked;
     chapterAnswerFinish.title = state.running ? '暂停后可更改章节测验完成方式。' : '';
+    chapterAnswerReminder.hidden = !enabled || !chapterAnswer.checked || chapterAnswerFinish.value !== 'submit';
+    skipUnknown.checked = selectedPreferences.chapterAnswerSkipUnknown !== false;
+    skipUnknown.disabled = chapterAnswerFinish.disabled;
+    chapterAnswerReminder.textContent = skipUnknown.checked ? '全卷答齐后提交。有题跳过时暂存草稿，继续后续任务。' : '按当前来源尽力补答，全卷答齐后提交。';
     const answerVideoQuiz = selectedPreferences.videoQuiz === 'answer';
     answerSources.hidden = quiz || !enabled || (!chapterAnswer.checked && !answerVideoQuiz) || !answerState;
     if (answerState && settings) {
@@ -218,10 +226,11 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     task.hidden = !task.textContent || quiz;
     count.textContent = `已完成 ${state.completed} 项 · 已跳过 ${state.skipped.length} 项`;
     count.hidden = quiz;
-    start.hidden = state.running || Boolean(answerState?.running) || (quiz && manualAnswerOnly());
+    const canContinue = state.phase === 'draft-review' || state.phase === 'paused';
+    start.hidden = state.running || Boolean(answerState?.running) || (quiz && manualAnswerOnly() && !canContinue);
     start.disabled = !enabled || saving || preferencesSaving || state.phase === 'unsupported';
-    start.textContent = state.phase === 'paused' ? '继续学习' : state.phase === 'complete' ? '重新开始' : '开始学习';
-    stop.hidden = !state.running && !answerState?.running;
+    start.textContent = canContinue ? '继续学习' : state.phase === 'complete' ? '重新开始' : '开始学习';
+    stop.hidden = state.phase !== 'draft-review' && !state.running && !answerState?.running;
     stop.disabled = false;
     skipped.hidden = state.skipped.length === 0;
     skippedSummary.textContent = `已跳过 ${state.skipped.length} 项 · 查看原因`;
@@ -271,6 +280,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   muted.addEventListener('change', () => { void savePreferences({ muted: muted.checked }); }, { signal });
   autoResume.addEventListener('change', () => { void savePreferences({ autoResume: autoResume.checked }); }, { signal });
   chapterAnswer.addEventListener('change', () => { void savePreferences({ chapterAnswer: chapterAnswer.checked }); }, { signal });
+  skipUnknown.addEventListener('change', () => { void savePreferences({ chapterAnswerSkipUnknown: skipUnknown.checked }); }, { signal });
   chapterAnswerFinish.addEventListener('change', () => {
     const value = chapterAnswerFinish.value;
     void savePreferences({ chapterAnswerFinish: value === 'submit' || value === 'stay' ? value : 'save' });
@@ -325,16 +335,27 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   start.addEventListener('click', () => { localError = ''; study.start(); }, { signal });
   stop.addEventListener('click', () => { localError = ''; study.stop(); context.questionAnswer?.stop(); }, { signal });
   const unsubscribe = study.subscribe((value) => {
-    const enteringQuiz = value.taskType === 'chapter-test' && (state.taskType !== 'chapter-test' || state.chapterTitle !== value.chapterTitle);
+    const enteringQuiz = value.taskType === 'chapter-test' && (state.taskType !== 'chapter-test' || state.chapterTitle !== value.chapterTitle
+      || (value.phase === 'draft-review' && state.phase !== 'draft-review'));
     state = value; render();
     if (enteringQuiz && root.isConnected && !root.closest('[hidden]')) answerView?.refresh?.();
   });
-  const unsubscribeAnswer = context.questionAnswer?.subscribe(value => { answerState = value; render(); });
+  let draftPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  const unsubscribeAnswer = context.questionAnswer?.subscribe(value => {
+    const invalidated = value.previewStale && (!answerState?.previewStale || value.message !== answerState.message);
+    answerState = value; render();
+    if (invalidated && !value.previewing && !value.running && state.phase === 'draft-review') {
+      clearTimeout(draftPreviewTimer);
+      draftPreviewTimer = setTimeout(() => {
+        if (state.phase === 'draft-review' && root.isConnected && !root.closest('[hidden]') && !answerState?.running) context.questionAnswer?.preview?.();
+      }, 150);
+    }
+  });
   render();
   return {
     element: root,
     update(value: Settings | undefined, pending: boolean) { settings = value; saving = pending; render(); },
     refresh() { state = study.getState(); answerView?.refresh?.(); render(); },
-    dispose() { disposed = true; unsubscribe(); unsubscribeAnswer?.(); unsubscribeNotifications(); answerView?.dispose(); tools.dispose(); listeners.abort(); root.remove(); },
+    dispose() { disposed = true; clearTimeout(draftPreviewTimer); unsubscribe(); unsubscribeAnswer?.(); unsubscribeNotifications(); answerView?.dispose(); tools.dispose(); listeners.abort(); root.remove(); },
   };
 }

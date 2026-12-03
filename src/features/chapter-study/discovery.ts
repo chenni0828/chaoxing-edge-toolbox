@@ -1,5 +1,6 @@
 import type { StudyFrameSnapshot, StudyTask, StudyTaskType } from './types';
 import { readStudyCardLocation } from './adapters/chapter';
+import { visible } from '../question-answer/adapters/shared';
 
 export interface StudyPageWindow extends Window {
   attachments?: unknown;
@@ -181,6 +182,7 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
   const candidates: Array<{ type: StudyTaskType; element: Element }> = [];
   const video = doc.querySelector('#video,#audio');
   const test = doc.querySelector('.TiMu');
+  const completedTest = Array.from(doc.querySelectorAll('.testTit_status_complete')).find(visible);
   const courseware = doc.querySelector('#img.imglook');
   const audioPpt = doc.querySelector('.swiper-container');
   const timedReader = doc.querySelector('iframe[name="bookifame"][src*="timing"]');
@@ -189,12 +191,11 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
   let readerLoading = false;
   const finishedJobIds = new Set<string>();
   if (video) candidates.push({ type: 'video', element: video });
-  else if (test) {
-    if (doc.querySelector('.testTit_status_complete')) {
-      const jobId = taskJobId(win, metadata(win, test));
-      if (jobId) finishedJobIds.add(jobId);
-    } else candidates.push({ type: 'chapter-test', element: test });
-  } else if (courseware) candidates.push({ type: 'courseware', element: courseware });
+  else if (completedTest) {
+    const jobId = taskJobId(win, metadata(win, test ?? completedTest));
+    if (jobId) finishedJobIds.add(jobId);
+  } else if (test) candidates.push({ type: 'chapter-test', element: test });
+  else if (courseware) candidates.push({ type: 'courseware', element: courseware });
   else if (timedReader) {
     try {
       const child = (timedReader as HTMLIFrameElement).contentWindow;

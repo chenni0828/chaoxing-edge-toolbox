@@ -9,7 +9,7 @@ import {
 } from './review';
 import { abortableDelay, type PacingWait } from '../answer-pacing/scheduler';
 import type {
-  AnswerControlSnapshot, AnswerPageCommand, AnswerPaper, AnswerResult, AnswerRow, AnswerSourceMode, AnswerSourcesStatus, ApplicableAnswer, CompletionPolicy,
+  AnswerControlSnapshot, AnswerGenerationMode, AnswerPageCommand, AnswerPaper, AnswerResult, AnswerRow, AnswerSourceMode, AnswerSourcesStatus, ApplicableAnswer, CompletionPolicy,
   ImportedAnswer, PreparedQuestion, QuestionAnswerController, QuestionAnswerState, QuestionTarget,
 } from './types';
 
@@ -18,21 +18,26 @@ interface Dependencies {
   canPreview?(): boolean;
   getSources(): Promise<AnswerSourcesStatus>;
   saveSource(source: AnswerSourceMode): Promise<void>;
-  generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<AnswerResult>;
+  generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void, mode?: AnswerGenerationMode): Promise<AnswerResult>;
   review?(request: QuestionReviewRequest, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<QuestionReviewResult>;
   waitBeforeFill?: PacingWait;
   watchInterval?: number;
 }
+type FindReloadedQuiz = (signal: AbortSignal) => Promise<StudyTarget | undefined>;
+type FinishQuestion = Extract<AnswerPageCommand, { action: 'finish' }>['expected'][number];
 export interface ChapterAnswerController extends QuestionAnswerController {
-  runChapter(target: StudyTarget, signal: AbortSignal, policy: CompletionPolicy, readyDeadline?: number): Promise<ChapterTestOutcome>;
+  runChapter(target: StudyTarget, signal: AbortSignal, policy: CompletionPolicy, readyDeadline?: number, findReloadedQuiz?: FindReloadedQuiz, skipUnknown?: boolean): Promise<ChapterTestOutcome>;
 }
 interface Run {
   abort: AbortController; chapter?: StudyTarget; policy?: CompletionPolicy; onlyId?: string; replace?: boolean;
   checkedVersions?: Map<string, string>;
-  source?: AnswerSourceMode;
+  sources?: AnswerSourcesStatus;
+  forceAi?: boolean;
+  skipUnknown?: boolean;
   invalidated?: boolean;
   chapterReadyDeadline?: number;
   chapterDiscoveryRevision?: number;
+  findReloadedQuiz?: FindReloadedQuiz;
   imported?: Map<string, ImportedAnswer>;
   importSource?: 'import' | 'local-bank';
   kind?: 'answer' | 'review';
@@ -40,7 +45,17 @@ interface Run {
 const identity = (target: QuestionTarget) => ({ documentKey: target.documentKey, scopeKey: target.scopeKey, key: target.question.key, fingerprint: target.question.fingerprint });
 const rowId = (target: QuestionTarget) => `${target.frameId}:${target.documentId ?? ''}:${target.documentKey}:${target.scopeKey}:${target.question.key}`;
 const cancelled = () => new DOMException('答题已暂停。', 'AbortError');
+const strictSubmitIncomplete = '提交前需要核实整卷题量、所有题目完成作答和平台提交入口，请留在当前测验核对。';
 class ChapterTestFrameChanged extends Error {}
+class NativeFinishRejected extends Error {}
+
+function keepExistingFields(existing: ApplicableAnswer, generated: ApplicableAnswer): ApplicableAnswer {
+  if (generated.texts) return { texts: generated.texts.map((text, i) => existing.texts?.[i] || text) };
+  if (generated.matches) return { matches: generated.matches.map((id, i) => existing.matches?.[i] || id) };
+  if (generated.children) return { children: generated.children.map(child =>
+    existing.children?.find(item => item.id === child.id && item.choices.length) ?? child) };
+  return generated;
+}
 
 /** The top page owns one serial queue shared by manual actions and chapter learning. */
 export function createQuestionAnswerController(deps: Dependencies): ChapterAnswerController {
@@ -171,37 +186,103 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       return;
     }
   }
-  const page = async (current: Run, target: QuestionTarget, command: AnswerPageCommand) => {
+  const page = async (current: Run, target: QuestionTarget, command: AnswerPageCommand, signal = current.abort.signal) => {
     check(current);
-    const result = await deps.runtime.page(target, command, current.abort.signal);
+    signal.throwIfAborted();
+    const result = await deps.runtime.page(target, command, signal);
     check(current);
-    if (!result.ok) throw new Error(result.error || '题目页面操作失败。');
+    signal.throwIfAborted();
+    if (!result.ok) {
+      const message = result.error || '题目页面操作失败。';
+      if (command.action === 'finish' && !result.finishUnconfirmed) throw new NativeFinishRejected(message);
+      throw new Error(message);
+    }
     return result;
   };
-  const read = async (current: Run, target: QuestionTarget): Promise<AnswerControlSnapshot> => {
-    const response = await page(current, target, { action: 'read', ...identity(target) });
+  const read = async (current: Run, target: QuestionTarget, signal?: AbortSignal): Promise<AnswerControlSnapshot> => {
+    const response = await page(current, target, { action: 'read', ...identity(target) }, signal);
     if (!response.control) throw new Error('无法读取本题填写状态。');
     return response.control;
   };
 
+  async function generateForRow(current: Run, row: AnswerRow, before: AnswerControlSnapshot): Promise<AnswerResult> {
+    const { target } = row;
+    const { question } = target;
+    current.sources ??= await refreshSources();
+    check(current);
+    const sources = current.sources;
+    if (!sources) throw new Error(state.sourcesError || '无法读取答题来源，请重新检查。');
+    const source = sources.selection;
+    if (!source) throw new Error('请先选择答题来源。');
+    const unresolved = (message: string): AnswerResult => ({ status: 'no-answer', source: source === 'bank' ? 'bank' : 'ai', text: '', message });
+    const tryForce = Boolean(current.forceAi || (current.chapter && !current.skipUnknown));
+    let bestEffort = Boolean(current.forceAi || (tryForce && (!before.ready || question.textRecognition || !question.supported)));
+    const aiPlan = planAnswerSource('ai', sources);
+    const regular = planAnswerSource(source, sources, Boolean(question.textRecognition), question.kind === 'program');
+    if (!bestEffort && !regular.first) {
+      if (question.textRecognition || question.kind === 'program') return unresolved(regular.message);
+      throw new Error(regular.message);
+    }
+    if (current.forceAi && source === 'bank') return unresolved('仅言溪模式下请先切换到允许 AI 的答题来源。');
+    const prepared: PreparedQuestion = { question, images: [], suggestionTitle: '', suggestionOptions: '' };
+    let input = prepared;
+    if (question.images.length) {
+      try {
+        const response = await page(current, target, { action: 'images', ...identity(target), ...(tryForce ? { force: true } : {}) });
+        if (!response.prepared) throw new Error('图片未能完整读取。');
+        input = response.prepared;
+      } catch (error) {
+        const live = await read(current, target);
+        if (live.ready !== before.ready || live.version !== before.version) throw new Error('图片读取期间题目或已有答案发生变化，请核对。', { cause: error });
+        if (!tryForce || source === 'bank') return unresolved(error instanceof Error ? error.message : '题目图片未能读取。');
+        input = { ...prepared, omittedImages: question.images.map((_, i) => i + 1) };
+      }
+      if (input.omittedImages?.length || (regular.first === 'ai' && sources.ai.supportsImages !== true)) {
+        if (!tryForce || source === 'bank') return unresolved('当前来源无法读取本题的全部配图。');
+        bestEffort = true;
+      }
+    }
+    const request = (mode: AnswerGenerationMode) => deps.generate(input, source, current.abort.signal,
+      text => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { text }); },
+      message => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { message }); }, mode);
+    const lookup = bestEffort && !current.forceAi && source !== 'ai' && sources.bank.configured
+      && question.kind !== 'program' && question.stem.trim() && !input.omittedImages?.length;
+    if (!bestEffort || lookup) {
+      const result = await request(lookup ? 'bank-lookup' : 'generate');
+      check(current);
+      if (result.status === 'answer' || !tryForce || source === 'bank' || !aiPlan.first) return result;
+    }
+    if (source === 'bank') return unresolved('仅言溪无法匹配此题，可手填或切换到允许 AI 的来源。');
+    if (!aiPlan.first) return unresolved(aiPlan.message);
+    updateRow(row.id, { message: '正在根据现有题面进行 AI 强答…' });
+    const result = await request('force-ai');
+    return { ...result, tags: [...(result.tags ?? []), { text: 'AI 强答' }] };
+  }
+
   async function answerOne(current: Run, row: AnswerRow): Promise<void> {
     check(current);
     const startedAt = Date.now();
-    const source = current.source;
-    if (!source && !current.imported) throw new Error('请先选择答题来源。');
-    const target = row.target;
-    if (!target.question.supported) { updateRow(row.id, { phase: 'unsupported', message: target.question.reason || '当前题目结构暂不支持，未填写。' }); return; }
+    const { target } = row;
+    const { question } = target;
+    const tryForce = Boolean(current.forceAi || (current.chapter && !current.skipUnknown));
+    if (!question.supported && !question.forceWritable && !tryForce && (!current.chapter || current.policy === 'stay')) {
+      updateRow(row.id, { phase: 'unsupported', message: question.reason || '当前题目结构暂不支持。' }); return;
+    }
     const before = await read(current, target);
     updateControl(row, before, true);
-    if (!before.ready) { updateRow(row.id, { phase: 'unsupported', message: before.error || '答题控件尚未就绪。' }); return; }
     current.checkedVersions?.set(row.id, before.version);
-    if (before.hasContent && !current.replace) {
-      updateRow(row.id, { phase: before.complete ? 'existing' : 'needs-review', message: before.complete ? '保留已有答案。' : '本题已有部分答案，保留原内容；请检查或确认覆盖。' });
+    if (before.ready && before.complete && before.hasContent && !current.replace) {
+      updateRow(row.id, { phase: 'existing', message: '保留已有答案。' });
       return;
     }
-    if (!current.imported && source && state.sources) {
-      const plan = planAnswerSource(source, state.sources, Boolean(target.question.textRecognition), target.question.kind === 'program');
-      if (!plan.first) { updateRow(row.id, { phase: 'needs-review', message: plan.message }); return; }
+    if (!tryForce && (!question.supported || !before.ready || (current.chapter && question.textRecognition))) {
+      updateRow(row.id, { phase: 'unsupported', message: question.reason || before.error || '本题含未识别文字，已跳过。' }); return;
+    }
+    const fillMissing = Boolean(before.hasContent && !before.hasRichContent && (current.chapter || current.forceAi) && before.ready
+      && (before.answer.texts || before.answer.matches || before.answer.children));
+    const preservePartial = before.hasContent && !current.replace && !fillMissing;
+    if (preservePartial && !tryForce) {
+      updateRow(row.id, { phase: 'needs-review', message: '本题已有部分答案，保留原内容，请核对。' }); return;
     }
     updateRow(row.id, { phase: 'querying', message: '正在获取答案…', text: '', source: undefined, tags: undefined });
     let monitoring = false;
@@ -212,7 +293,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       monitoring = true;
       void read(current, target).then(snapshot => {
         if (!watching) return;
-        if (!snapshot.ready || snapshot.version !== before.version) { updateControl(row, snapshot, true); throw new Error('题目或已有答案已变化，已暂停，未覆盖你的修改。'); }
+        if (snapshot.ready !== before.ready || snapshot.version !== before.version) { updateControl(row, snapshot, true); throw new Error('题目或已有答案已变化，已暂停，未覆盖你的修改。'); }
       }).catch(error => {
         if (watching && !current.abort.signal.aborted && run === current) {
           changed = error instanceof Error ? error : new Error('题目已变化。');
@@ -228,27 +309,12 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         if (!answer) throw new Error('导入答案未通过题型与选项核对，未填写。');
         result = { status: 'answer', source: current.importSource ?? 'import', text: JSON.stringify(answer), answer };
       } else {
-        let prepared: PreparedQuestion = { question: target.question, images: [], suggestionTitle: '', suggestionOptions: '' };
-        if (target.question.images.length) {
-          try {
-            const { prepared: withImages } = await page(current, target, { action: 'images', ...identity(target) });
-            if (!withImages) throw new Error('图片未能完整读取，本题未请求答案。');
-            prepared = withImages;
-          } catch (error) {
-            const live = await read(current, target);
-            if (!live.ready || live.version !== before.version) throw error;
-            updateRow(row.id, { phase: 'needs-review', message: error instanceof Error ? error.message : '图片未能读取。' });
-            return;
-          }
-        }
-        result = await deps.generate(prepared, source!, current.abort.signal, text => {
-          if (run === current && !current.abort.signal.aborted) updateRow(row.id, { text });
-        }, message => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { message }); });
+        result = await generateForRow(current, row, before);
       }
       check(current);
       updateRow(row.id, { text: result.text, source: result.source, tags: result.tags });
-      if (result.status !== 'answer' || !result.answer) {
-        updateRow(row.id, { phase: 'needs-review', message: result.message || '没有可可靠填写的答案，请手动处理。' });
+      if (result.status !== 'answer' || !result.answer || !before.ready || preservePartial) {
+        updateRow(row.id, { phase: 'needs-review', message: result.message || (preservePartial ? '已有手填内容，请参照生成的答案补全。' : '没有可可靠填写的答案，请手动处理。') });
         return;
       }
       await deps.waitBeforeFill?.(startedAt, current.abort.signal, message => updateRow(row.id, { message }));
@@ -260,7 +326,8 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       watching = false;
       clearInterval(watch);
       const written = await page(current, target, {
-        action: 'write', ...identity(target), expectedVersion: before.version, answer: result.answer, replace: Boolean(current.replace),
+        action: 'write', ...identity(target), expectedVersion: before.version, answer: fillMissing ? keepExistingFields(before.answer, result.answer) : result.answer,
+        replace: Boolean(current.replace || fillMissing), ...(tryForce && question.forceWritable ? { force: true } : {}),
       });
       if (!written.control?.complete) throw new Error('填写后的状态未通过核对，请检查本题。');
       current.checkedVersions?.set(row.id, written.control.version);
@@ -438,7 +505,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
               && !question.fields.length && !question.children.length && !question.program)
               || question.reason === '编程编辑器尚未就绪，请稍候重新读取。'
               || (question.textRecognition?.status === 'pending' && question.reason === '正在准备本页加密文字，请稍候重新读取。'));
-            if (questions.length > 0 && !loading) return [target];
+            if (questions.length > 0 && !loading && !target.snapshot.loadingQuestions) return [target];
             waitMessage = '章节测验题目尚未加载完成，请等题目显示后再继续。';
           }
         }
@@ -450,6 +517,50 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!timeout.aborted) throw error;
     }
     throw new Error(waitMessage);
+  }
+
+  async function verifyReloadedDraft(current: Run, original: AnswerFrameSnapshot, expected: FinishQuestion[], acknowledged = false): Promise<boolean> {
+    const { chapter, findReloadedQuiz } = current;
+    if (!chapter?.documentId || !findReloadedQuiz) return acknowledged;
+    const timeout = AbortSignal.timeout(8000);
+    const signal = AbortSignal.any([current.abort.signal, timeout]);
+    const questions = new Map(expected.map(item => [item.key, item]));
+    emit({ message: '正在核对测验重载后恢复的草稿…' });
+    try {
+      while (!signal.aborted) {
+        const replacement = await findReloadedQuiz(signal);
+        signal.throwIfAborted();
+        check(current);
+        if (replacement) {
+          if (!replacement.documentId || replacement.documentId === chapter.documentId || replacement.key !== chapter.key
+            || replacement.jobId !== chapter.jobId || replacement.type !== 'chapter-test') return false;
+          const frames = await deps.runtime.scan(signal);
+          signal.throwIfAborted();
+          const live = frames.find(frame => frame.frameId === replacement.frameId && frame.documentId === replacement.documentId);
+          if (live?.snapshot.scene === 'chapter-test' && live.snapshot.questions.length) {
+            const { snapshot } = live;
+            if (snapshot.complete || snapshot.documentKey === original.snapshot.documentKey || snapshot.scopeKey !== original.snapshot.scopeKey) return false;
+            if (snapshot.allLoaded && snapshot.questions.length !== questions.size) return false;
+            if (snapshot.questions.length === questions.size) {
+              const keys = new Set(snapshot.questions.map(question => question.key));
+              if (keys.size !== questions.size || snapshot.questions.some(question => questions.get(question.key)?.fingerprint !== question.fingerprint)) return false;
+              for (const question of snapshot.questions) {
+                const control = await read(current, { frameId: live.frameId, documentId: live.documentId,
+                  documentKey: snapshot.documentKey, scopeKey: snapshot.scopeKey, question }, signal);
+                if ((!acknowledged && !control.ready) || control.version !== questions.get(question.key)?.version) return false;
+              }
+              return true;
+            }
+          }
+        }
+        await abortableDelay(250, signal);
+      }
+    } catch (error) {
+      check(current);
+      if (timeout.aborted) return acknowledged;
+      throw error;
+    }
+    return acknowledged;
   }
 
   async function execute(current: Run): Promise<ChapterTestOutcome | undefined> {
@@ -492,7 +603,11 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       const rows = allRows.filter(row => !scope.find(frame => frame.frameId === row.target.frameId && frame.documentId === row.target.documentId)?.snapshot.complete);
       if (!rows.length) throw new Error('没有识别到可用题目子页面。请等待内容加载；未知页面模板暂不支持。');
       if (current.onlyId && !rows.some(row => row.id === current.onlyId && row.target.question.fingerprint === previous.get(row.id)?.target.question.fingerprint)) throw new Error('目标题目已变化，请重新开始读取。');
-      if (!current.imported) {
+      if (current.forceAi && !scope.some(frame => frame.snapshot.scene === 'chapter-test' && rows.some(row =>
+        row.id === current.onlyId && row.target.frameId === frame.frameId && row.target.documentId === frame.documentId))) {
+        throw new Error('AI 强答只用于当前章节测验的题目。');
+      }
+      if (!current.imported && !current.chapter && !current.forceAi) {
         const sources = await refreshSources();
         check(current);
         if (!sources) throw new Error(state.sourcesError || '答题来源配置已变化，请重新开始。');
@@ -505,7 +620,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
           check(current);
           throw new Error(plan.message);
         }
-        current.source = sources.selection;
+        current.sources = sources;
       }
       emit({ phase: 'running', message: current.imported ? '正在填写已核对的导入答案；已有内容默认保留。' : '正在逐题获取并填写答案；可随时暂停。' });
       for (const row of rows) {
@@ -526,38 +641,54 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         return;
       }
       if (current.policy === 'stay') {
-        emit({ phase: 'complete', message: '章节测验填写结束，已停留等待检查。' });
-        return { status: 'attention', message: '章节测验已填写，请检查后手动保存或提交。' };
+        const needsReview = state.rows.some(row => row.phase !== 'filled' && row.phase !== 'existing');
+        const message = needsReview ? '章节测验仍有未答或需检查的题目，请核对后手动保存或提交。' : '章节测验已填写，请检查后手动保存或提交。';
+        emit({ phase: 'complete', message });
+        return { status: 'attention', message };
       }
       const frame = scope[0];
       if (scope.length !== 1 || !frame) throw new Error('章节测验范围不唯一，无法自动保存或提交。');
-      if (current.policy === 'submit' && (!frame.snapshot.allLoaded || !frame.snapshot.canSubmit
-          || state.rows.some(row => !['filled', 'existing'].includes(row.phase)))) throw new Error('仍有未处理题目、分页或无法核对的内容，已停留，未自动提交。');
-      if (current.policy === 'save' && !frame.snapshot.canSave) throw new Error('当前页面没有已支持的保存入口，已停留避免丢失答案。');
-      const expected: Array<{ key: string; fingerprint: string; version: string }> = [];
+      const expected: FinishQuestion[] = [];
+      let hasDraftContent = false;
+      let allReadable = true;
+      let allAnswered = true;
       for (const row of state.rows) {
         const control = await read(current, row.target);
         updateControl(row, control, true);
-        if (!control.ready) throw new Error('题目控件未就绪，已停留，未保存或提交。');
+        allReadable &&= control.ready;
+        allAnswered &&= control.ready && control.complete;
         const checkedVersion = current.checkedVersions.get(row.id);
         if (checkedVersion !== undefined && control.version !== checkedVersion) throw new Error('填写后答案发生变化，已停留，请检查后自行保存或提交。');
-        if (current.policy === 'submit' && !control.complete) throw new Error('仍有题目未完整填写，未自动提交。');
         expected.push({ key: row.target.question.key, fingerprint: row.target.question.fingerprint, version: control.version });
+        hasDraftContent ||= control.hasContent;
       }
-      emit({ completion: current.policy === 'submit' ? 'submitting' : 'saving', message: current.policy === 'submit' ? '正在提交并等待平台确认…' : '正在保存草稿并等待平台确认…' });
-      const result = await page(current, rows[0].target, {
-        action: 'finish', documentKey: frame.snapshot.documentKey, scopeKey: frame.snapshot.scopeKey,
-        policy: current.policy ?? 'save', expected,
-      });
-      if (result.outcome !== (current.policy === 'submit' ? 'submitted' : 'saved')) throw new Error('平台尚未确认操作成功，已停留检查。');
-      const saved = result.outcome === 'saved';
+      if (!allAnswered && !current.skipUnknown) throw new Error('仍有题目未能填好，请核对本题结果或手动补答后继续学习。');
+      const saved = current.policy !== 'submit' || !allAnswered;
+      if (!saved && (!frame.snapshot.allLoaded || !frame.snapshot.canSubmit)) throw new Error(strictSubmitIncomplete);
+      if (saved && !frame.snapshot.canSave) throw new Error('当前页面没有已支持的保存入口，已停留避免丢失答案。');
+      emit({ completion: saved ? 'saving' : 'submitting', message: saved ? '正在保存草稿并等待平台确认…' : '正在提交并等待平台确认…' });
+      let confirmedAfterReload = false;
+      try {
+        const result = await page(current, rows[0].target, {
+          action: 'finish', documentKey: frame.snapshot.documentKey, scopeKey: frame.snapshot.scopeKey,
+          policy: saved ? 'save' : 'submit', expected,
+        });
+        if (result.outcome !== (saved ? 'saved' : 'submitted')) throw new Error('平台尚未确认操作成功，已停留检查。');
+        confirmedAfterReload = result.confirmedAfterReload === true;
+      } catch (error) {
+        check(current);
+        // A persisted draft can be read from a replacement document even if the old frame lost its reply.
+        if (error instanceof NativeFinishRejected || !saved || !allReadable || !hasDraftContent || !(await verifyReloadedDraft(current, frame, expected))) throw error;
+      }
+      if (saved && confirmedAfterReload && !(await verifyReloadedDraft(current, frame, expected, true))) throw new Error('平台已提示暂存，但重载后的草稿和保存前不一致，请核对。');
       const message = saved ? '章节测验已保存、待提交，继续后续学习。' : '平台已确认测验提交，继续后续学习。';
       emit({ phase: 'complete', completion: saved ? 'saved' : 'submitted', message,
         ...(!saved ? { papers: state.papers?.map(paper => ({ ...paper, complete: true })),
           rows: state.rows.map(row => ({ ...row, readOnly: true })) } : {}) });
       return { status: 'acted', message, chapterIncomplete: saved };
     } catch (error) {
-      const message = current.invalidated ? '题目页面已更换，请重新读取题目。' : error instanceof Error ? error.message : '答题失败，请检查页面。';
+      const message = current.invalidated ? (state.completion === 'submitting' ? '提交结果未确认，请先核对平台提交状态，再继续章节学习。' : '题目页面已更换，请重新读取题目。')
+        : error instanceof Error ? error.message : '答题失败，请检查页面。';
       const draftSaveUnconfirmed = state.completion === 'saving';
       if (draftSaveUnconfirmed || state.completion === 'submitting') emit({ completion: 'unconfirmed' });
       if (activeId) updateRow(activeId, { phase: current.abort.signal.aborted && message === '答题已暂停。' ? 'pending' : 'error', message });
@@ -600,7 +731,11 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     previewRequested = false;
     // Mounting a late iframe or question invalidates only the current read-only probe.
     if (run?.chapterDiscoveryRevision !== undefined) { run.chapterDiscoveryRevision += 1; return; }
-    if (run) { run.invalidated = true; stop(); }
+    if (run) {
+      run.invalidated = true;
+      // A finish may reload the quiz. Keep its confirmation request alive until it settles.
+      if (state.completion !== 'saving' && state.completion !== 'submitting') stop();
+    }
     emit({
       rows: state.rows.map(row => ({ ...row, readOnly: true, review: undefined })),
       previewing: false, previewStale: true, reviewing: false, reviewProgress: undefined, reviewError: undefined,
@@ -637,6 +772,11 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       emit({ followProgress: true, ...(!state.previewStale && state.rows.some(row => row.id === state.activeId) ? { selectedId: state.activeId } : {}) });
     },
     retry(id, replace = false) { if (state.rows.some(row => row.id === id)) launch({ onlyId: id, replace }); },
+    forceAnswer(id) {
+      if (state.previewStale || !state.papers?.some(paper => paper.scene === 'chapter-test' && !paper.complete && paper.rowIds.includes(id))) return;
+      if (state.source === 'bank') { emit({ message: '仅言溪模式下请先切换到允许 AI 的答题来源。' }); return; }
+      launch({ onlyId: id, forceAi: true });
+    },
     setSource(source) {
       if (run || disposed || state.sourceSaving || !['prefer-bank', 'bank', 'ai'].includes(source)) return;
       const previous = state.source;
@@ -652,9 +792,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       else { ++previewRevision; previewRequested = false; emit({ previewing: false }); }
       if (!disposed && !state.sourceSaving) void refreshSources();
     },
-    async runChapter(target, signal, policy, readyDeadline = Date.now() + 30000) {
+    async runChapter(target, signal, policy, readyDeadline = Date.now() + 30000, findReloadedQuiz, skipUnknown = true) {
       if (run) return { status: 'attention', message: '答题面板已有任务，请结束后继续章节学习。' };
-      const current: Run = { abort: new AbortController(), chapter: target, policy, chapterReadyDeadline: readyDeadline };
+      const current: Run = { abort: new AbortController(), chapter: target, policy, chapterReadyDeadline: readyDeadline, findReloadedQuiz, skipUnknown };
       const abort = () => { current.abort.abort(); deps.runtime.cancel(); };
       if (signal.aborted) abort();
       signal.addEventListener('abort', abort, { once: true });

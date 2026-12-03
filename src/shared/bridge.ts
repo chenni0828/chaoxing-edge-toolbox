@@ -4,7 +4,7 @@ import type { AnswerSnapshot, AnswerWriteRequest, AnswerWriteResult, CurrentQues
 import type { StudyPageRequest, StudyPageResult, StudyTaskProgress } from '../features/chapter-study/types';
 import { isStudyPageRequest, isStudyPageResult, isStudyProgress } from '../features/chapter-study/protocol';
 import type { AnswerPageCommand, AnswerPageResult } from '../features/question-answer/types';
-import { isAnswerPageCommand, isAnswerPageResult } from '../features/question-answer/protocol';
+import { isAnswerPageCommand, isAnswerPageResult, isFinishStartedAt } from '../features/question-answer/protocol';
 
 const CHANNEL = 'chaoxing-toolbox:page:v1';
 export type BridgeMessage =
@@ -16,6 +16,7 @@ export type BridgeMessage =
   | { channel: typeof CHANNEL; kind: 'editor-result'; requestId: string; result: AnswerSnapshot | AnswerWriteResult }
   | { channel: typeof CHANNEL; kind: 'answer-command'; requestId: string; command: AnswerPageCommand }
   | { channel: typeof CHANNEL; kind: 'answer-result'; requestId: string; result: AnswerPageResult }
+  | { channel: typeof CHANNEL; kind: 'answer-finish-started'; requestId: string; startedAt: number }
   | { channel: typeof CHANNEL; kind: 'study-command'; requestId: string; request: StudyPageRequest }
   | { channel: typeof CHANNEL; kind: 'study-progress'; requestId: string; progress: StudyTaskProgress }
   | { channel: typeof CHANNEL; kind: 'study-result'; requestId: string; result: StudyPageResult };
@@ -74,6 +75,9 @@ export function parseBridgeData(data: unknown): BridgeMessage | null {
   if (typeof value.requestId === 'string' && /^[\w-]{1,100}$/.test(value.requestId)) {
     if (value.kind === 'answer-command' && isAnswerPageCommand(value.command)) return value as unknown as BridgeMessage;
     if (value.kind === 'answer-result' && isAnswerPageResult(value.result)) return value as unknown as BridgeMessage;
+    if (value.kind === 'answer-finish-started' && isFinishStartedAt(value.startedAt)) {
+      return { channel: CHANNEL, kind: value.kind, requestId: value.requestId, startedAt: value.startedAt };
+    }
     if (value.kind === 'study-command' && isStudyPageRequest(value.request)) return value as unknown as BridgeMessage;
     if (value.kind === 'study-result' && isStudyPageResult(value.result)) return value as unknown as BridgeMessage;
     if (value.kind === 'study-progress' && isStudyProgress(value.progress)) return value as unknown as BridgeMessage;

@@ -1,5 +1,6 @@
 export type QuestionKind = 'single' | 'multiple' | 'judgement' | 'completion' | 'line' | 'fill' | 'reader' | 'program' | 'unsupported';
 export type AnswerSourceMode = 'prefer-bank' | 'bank' | 'ai';
+export type AnswerGenerationMode = 'generate' | 'bank-lookup' | 'force-ai';
 export type AnswerSource = 'bank' | 'bank-ai' | 'ai' | 'import' | 'local-bank';
 export type CompletionPolicy = 'save' | 'submit' | 'stay';
 export const ANSWER_PREFERENCES_KEY = 'toolbox.question-answer.preferences.v1';
@@ -24,6 +25,8 @@ export interface QuestionSnapshot {
   key: string; fingerprint: string; number: string; kind: QuestionKind; stem: string;
   options: QuestionOption[]; fields: QuestionField[]; children: QuestionChild[]; images: string[];
   supported: boolean; reason?: string;
+  /** A chapter question with a known control layout can accept a verified best-effort answer. */
+  forceWritable?: true;
   program?: QuestionProgram;
   textRecognition?: QuestionTextRecognition;
   /** Read-only, fully formatted copy text captured alongside the question; never an answer input. */
@@ -35,10 +38,12 @@ export interface ApplicableAnswer {
 }
 export interface AnswerControlSnapshot {
   ready: boolean; version: string; hasContent: boolean; complete: boolean; answer: ApplicableAnswer; error?: string;
+  hasRichContent?: boolean;
 }
 export interface QuestionPageSnapshot {
   documentKey: string; scopeKey: string; scene: 'chapter-test' | 'homework' | 'exam' | 'zjooc-test' | 'unsupported';
   questions: QuestionSnapshot[]; complete: boolean; allLoaded: boolean; canSave: boolean; canSubmit: boolean; reason?: string;
+  loadingQuestions?: true;
 }
 export interface QuestionTarget {
   frameId: number; documentId?: string; documentKey: string; scopeKey: string; question: QuestionSnapshot;
@@ -46,6 +51,8 @@ export interface QuestionTarget {
 export interface ImportedAnswer { target: QuestionTarget; answer: ApplicableAnswer }
 export interface PreparedQuestion {
   question: QuestionSnapshot; images: string[]; suggestionTitle: string; suggestionOptions: string;
+  /** One-based positions of images unavailable for an explicitly best-effort AI request. */
+  omittedImages?: number[];
 }
 export interface AnswerResult {
   status: 'answer' | 'no-answer'; source: AnswerSource; text: string; answer?: ApplicableAnswer;
@@ -54,14 +61,18 @@ export interface AnswerResult {
 export interface QuestionIdentity { documentKey: string; scopeKey: string; key: string; fingerprint: string }
 export type AnswerPageCommand =
   | { action: 'inspect' }
-  | ({ action: 'read' | 'images' } & QuestionIdentity)
-  | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean } & QuestionIdentity)
+  | ({ action: 'read' } & QuestionIdentity)
+  | ({ action: 'images'; force?: boolean } & QuestionIdentity)
+  | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean; force?: boolean } & QuestionIdentity)
   | { action: 'finish'; documentKey: string; scopeKey: string; policy: 'save' | 'submit';
       expected: Array<{ key: string; fingerprint: string; version: string }> }
+  | ({ action: 'finish-feedback'; token: string; policy: 'save' | 'submit' } & (
+      { phase: 'watch' | 'clear'; startedAt?: never } | { phase: 'read'; startedAt: number }))
   | { action: 'cancel' };
 export interface AnswerPageResult {
   ok: boolean; error?: string; warning?: string; snapshot?: QuestionPageSnapshot; control?: AnswerControlSnapshot;
   prepared?: PreparedQuestion; outcome?: 'saved' | 'submitted';
+  finishUnconfirmed?: true; confirmedAfterReload?: true;
 }
 export type AnswerRowPhase = 'pending' | 'querying' | 'filled' | 'existing' | 'unsupported' | 'error' | 'needs-review';
 export interface AnswerRow {
@@ -94,6 +105,7 @@ export interface QuestionAnswerController {
   refreshSources(): void; settingsChanged(): void; dispose(): void;
   preview?(): void; selectQuestion?(id: string): void; followProgress?(): void;
   reviewAnswers?(): void;
+  forceAnswer?(id: string): void;
   applyImportedAnswers?(entries: ImportedAnswer[], source?: 'import' | 'local-bank'): Promise<void>;
 }
 export const ANSWER_FRAME_PORT = 'toolbox:question-answer:frames:v1';

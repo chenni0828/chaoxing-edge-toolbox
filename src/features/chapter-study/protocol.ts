@@ -46,6 +46,7 @@ export function isStudyPreferences(value: unknown): value is StudyPreferences {
     && (value.videoQuiz === undefined || value.videoQuiz === 'random' || value.videoQuiz === 'ignore' || value.videoQuiz === 'answer')
     && (value.autoResume === undefined || typeof value.autoResume === 'boolean')
     && (value.chapterAnswer === undefined || typeof value.chapterAnswer === 'boolean')
+    && (value.chapterAnswerSkipUnknown === undefined || typeof value.chapterAnswerSkipUnknown === 'boolean')
     && (value.chapterAnswerFinish === undefined || value.chapterAnswerFinish === 'save' || value.chapterAnswerFinish === 'submit' || value.chapterAnswerFinish === 'stay');
 }
 export function isStudyPageRequest(value: unknown): value is StudyPageRequest {
@@ -97,9 +98,15 @@ export function isStudySession(value: unknown): value is StudySession {
   if (!record(value) || !short(value.courseKey, 300) || !isStudyId(value.runId) || !short(value.anchorId, 100)
       || typeof value.paused !== 'boolean' || !Number.isSafeInteger(value.completed) || (value.completed as number) < 0
       || (value.expectedChapterId !== undefined && !short(value.expectedChapterId, 100))
+      || (value.lastChapterId !== undefined && !short(value.lastChapterId, 100))
+      || (value.reviewingDraftChapterId !== undefined && !isChapterId(value.reviewingDraftChapterId))
       || (value.finished !== undefined && typeof value.finished !== 'boolean')
       || (value.startedByUser !== undefined && typeof value.startedByUser !== 'boolean')
       || (value.startMode !== undefined && value.startMode !== 'first-unfinished' && value.startMode !== 'current-forward')) return false;
   return Array.isArray(value.visited) && value.visited.length <= 5000 && value.visited.every(id => short(id, 100))
-    && Array.isArray(value.skipped) && value.skipped.length <= 5000 && value.skipped.every(item => short(item, 500));
+    && (value.pendingDraftCredit === undefined || (Array.isArray(value.pendingDraftCredit) && value.pendingDraftCredit.length <= 5000 && value.pendingDraftCredit.every(isChapterId)))
+    && Array.isArray(value.skipped) && value.skipped.length <= 5000 && value.skipped.every(item => short(item, 500))
+    && (value.savedDrafts === undefined || (Array.isArray(value.savedDrafts) && value.savedDrafts.length <= 5000
+      && value.savedDrafts.every(draft => record(draft) && isStudyCardIdentity(draft) && short(draft.taskKey, 300)
+        && short(draft.jobId, 100) && (draft.label === undefined || short(draft.label, 500)))));
 }

@@ -3,6 +3,7 @@ export const chapterStudyStyles = `
 .study-answer-source { display: grid; gap: 6px; }
 .study-quiz-controls { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--border-inner); border-radius: 12px; }
 .study-quiz-controls .study-field { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.study-quiz-reminder { margin: 0; padding: 6px 8px; border: 1px solid var(--warning-border); border-radius: 10px; color: var(--warning-text); background: var(--warning-bg); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .study-playback { border: 1px solid var(--border-inner); border-radius: 12px; color: var(--text-body); font-size: 12px; }
 .study-playback > summary { padding: 6px 9px; cursor: pointer; }
 .study-playback .study-preferences { border: 0; padding-top: 0; }

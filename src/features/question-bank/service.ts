@@ -49,7 +49,7 @@ function tags(value: unknown, token: string): AnswerResult['tags'] {
 }
 
 /** Parses the question bank v2 response; code=0 carries a hint, never an answer. */
-export function parseQuestionBankResponse(prepared: PreparedQuestion, value: unknown, token = ''): AnswerResult {
+export function parseQuestionBankResponse(prepared: PreparedQuestion, value: unknown, token = '', bestEffort = false): AnswerResult {
   if (!record(value) || !Number.isSafeInteger(value.code) || !record(value.data)) {
     throw new QuestionBankError('format', '言溪题库响应格式无效，已暂停；请检查配置后手动重试。');
   }
@@ -69,7 +69,10 @@ export function parseQuestionBankResponse(prepared: PreparedQuestion, value: unk
   const raw = data.answer ?? '';
   const safe = redactAnswer(raw, token, prepared.question.images);
   const text = (typeof safe === 'string' ? safe : JSON.stringify(safe)).slice(0, 32000);
-  const answer = normalizeAnswer(canonicalQuestion(prepared.question), safe);
+  const answer = normalizeAnswer(canonicalQuestion(prepared.question), safe, bestEffort);
+  if (bestEffort && !answer && !prepared.question.supported && !prepared.question.forceWritable && text.trim()) {
+    return { status: 'answer', source: data.ai ? 'bank-ai' : 'bank', text, tags: extraTags, message: '言溪返回了参考答案，请在页面手填。' };
+  }
   return { status: answer ? 'answer' : 'no-answer', source: data.ai ? 'bank-ai' : 'bank', text, ...(answer ? { answer } : {}),
     tags: extraTags, ...(!answer ? { message: '言溪题库未返回可可靠填入的答案。' } : {}) };
 }
@@ -98,7 +101,7 @@ async function readResponse(response: Response): Promise<unknown> {
 }
 
 /** Background-only call: a fixed endpoint, private token, no cookie or redirect forwarding. */
-export async function queryQuestionBank(config: QuestionBankConfig, prepared: PreparedQuestion, signal: AbortSignal): Promise<AnswerResult> {
+export async function queryQuestionBank(config: QuestionBankConfig, prepared: PreparedQuestion, signal: AbortSignal, bestEffort = false): Promise<AnswerResult> {
   validateQuestionBankConfig(config);
   if (signal.aborted) throw new QuestionBankError('cancelled', '已取消题库查询。');
   const abort = new AbortController();
@@ -122,7 +125,7 @@ export async function queryQuestionBank(config: QuestionBankConfig, prepared: Pr
     if (response.status === 401 || response.status === 403) throw new QuestionBankError('auth', '言溪题库鉴权失败，请检查 Token。');
     if (response.status === 429) throw new QuestionBankError('rate-limit', '言溪题库限流或额度不足，请检查后手动重试。');
     if (!response.ok) throw new QuestionBankError('http', `言溪题库请求失败（HTTP ${response.status}），已暂停。`);
-    const result = parseQuestionBankResponse(prepared, await readResponse(response), config.token);
+    const result = parseQuestionBankResponse(prepared, await readResponse(response), config.token, bestEffort);
     if (signal.aborted) throw new QuestionBankError('cancelled', '已取消题库查询。');
     return result;
   } catch (error) {

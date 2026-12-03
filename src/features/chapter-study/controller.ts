@@ -7,6 +7,7 @@ import {
 
 export interface ChapterTestHandlerContext {
   runId: string; signal: AbortSignal; preferences: StudyPreferences; startedByUser: boolean; discoveryDeadline: number;
+  findReloadedQuiz(signal: AbortSignal): Promise<StudyTarget | undefined>;
 }
 export type ChapterTestHandler = (target: StudyTarget, context: ChapterTestHandlerContext) => Promise<ChapterTestOutcome>;
 export interface StudyDependencies {
@@ -23,17 +24,21 @@ interface Worker {
   frameKey: string;
   stage: 'loading' | 'navigation' | 'card' | 'scan' | 'task' | 'confirming';
   expectedChapterId?: string;
+  retryDraftChapterId?: string;
 }
 
 class Attention extends Error {}
 
 const cardDiscoveryTimeout = 30_000;
 const directoryRefreshWait = 15_000;
+const draftConfirmationWait = 4_000;
+const draftPendingSuffix = '（已保存、待提交）';
 
 interface CardWork {
   processed: Set<string>;
   processedJobs: Set<string>;
   incomplete: boolean;
+  inventoryEmpty: boolean;
 }
 
 function interrupted(): Error { return new DOMException('章节学习已取消。', 'AbortError'); }
@@ -51,6 +56,10 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 export function createStudyController({ document: doc, isEnabled, runtime, chapterTestHandler, resolveVideoQuiz }: StudyDependencies): StudyController {
   const handleChapterTest: ChapterTestHandler = chapterTestHandler ?? (async () => ({ status: 'skipped', message: '章节测验需手动完成。' }));
   const listeners = new Set<(state: StudyState) => void>();
+  const navigation = doc.defaultView?.performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+  // A reload keeps this round and restarts from the chapter that is open now; a fresh page
+  // load without a stored session still starts from the configured learning mode.
+  let pendingReload = navigation?.type === 'reload';
   let preferences = defaultStudyPreferences();
   let state: StudyState = { phase: 'disabled', running: false, message: '章节学习已关闭。', chapterTitle: '', completed: 0, skipped: [], preferences };
   let session: StudySession | undefined;
@@ -61,13 +70,16 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
   let initialized = false;
   let enabled = isEnabled();
   let preferenceRevision = 0;
-  let writes = Promise.resolve();
+  let pendingWrite: Promise<void> | undefined;
   let evaluation = 0;
   let explicitResume = false;
   let resumeCurrent = false;
   let freshStart = false;
   let locallyPaused = false;
   let userStartRequested = false;
+  let retryDraftChapterId: string | undefined;
+  let manualPick: string | undefined;
+  let draftMonitor: AbortController | undefined;
 
   function emit(update: Partial<StudyState>): void {
     if (disposed) return;
@@ -83,11 +95,18 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
 
   function clearNotice(): void { if (session) notice(session.runId, 'clear'); }
 
+  function stopDraftMonitor(): void {
+    draftMonitor?.abort();
+    draftMonitor = undefined;
+  }
+
   function persist(): Promise<void> {
     if (!session) return Promise.resolve();
-    const copy = { ...session, visited: [...session.visited], skipped: [...session.skipped] };
-    writes = writes.catch(() => {}).then(() => runtime.writeSession(copy));
-    return writes;
+    const copy = { ...session, visited: [...session.visited], skipped: [...session.skipped],
+      savedDrafts: session.savedDrafts?.map(draft => ({ ...draft })), pendingDraftCredit: session.pendingDraftCredit?.slice() };
+    const write = pendingWrite ? pendingWrite.catch(() => {}).then(() => runtime.writeSession(copy)) : runtime.writeSession(copy);
+    pendingWrite = write;
+    return write.finally(() => { if (pendingWrite === write) pendingWrite = undefined; });
   }
 
   function cancelWorker(): void {
@@ -158,6 +177,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     current.frameKey = page.frameKey;
     current.expectedChapterId = undefined;
     session.expectedChapterId = undefined;
+    session.lastChapterId = chapterId;
     await persist();
     return page;
   }
@@ -182,8 +202,88 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (session && !session.skipped.includes(bounded)) session.skipped.push(bounded);
   }
 
+  type Draft = NonNullable<StudySession['savedDrafts']>[number];
+
+  function clearDrafts(chapterId: string, matches: (draft: Draft) => boolean): boolean {
+    if (!session?.savedDrafts) return false;
+    const removed = session.savedDrafts.filter(draft => draft.chapterId === chapterId && matches(draft));
+    if (!removed.length) return false;
+    session.savedDrafts = session.savedDrafts.filter(draft => !removed.includes(draft));
+    const labels = new Set(removed.map(draft => draft.label));
+    if (removed.some(draft => !draft.label) && !session.savedDrafts.some(draft => draft.chapterId === chapterId)) {
+      const chapters = readChapterPage(doc)?.chapters ?? [];
+      const title = chapters.find(chapter => chapter.id === chapterId)?.title;
+      if (title && chapters.filter(chapter => chapter.title === title).length === 1) {
+        for (const label of session.skipped) if (label.startsWith(title + '：') && label.endsWith(draftPendingSuffix)) labels.add(label);
+      }
+    }
+    for (const draft of session.savedDrafts) labels.delete(draft.label);
+    session.skipped = session.skipped.filter(label => !labels.has(label));
+    return true;
+  }
+
+  function confirmDraftChapter(chapterId: string): void {
+    if (!session?.pendingDraftCredit?.includes(chapterId)) return;
+    clearDrafts(chapterId, () => true);
+    session.pendingDraftCredit = session.pendingDraftCredit.filter(id => id !== chapterId);
+    if (!session.visited.includes(chapterId)) session.visited.push(chapterId);
+    session.completed++;
+  }
+
+  function monitorDraft(chapterId: string): void {
+    if (draftMonitor) return;
+    const abort = new AbortController();
+    draftMonitor = abort;
+    const signal = abort.signal;
+    const observe = async () => {
+      while (!signal.aborted && session?.reviewingDraftChapterId === chapterId) {
+        const page = readChapterPage(doc);
+        const drafts = session.savedDrafts?.filter(draft => draft.chapterId === chapterId && draft.cardIndex === page?.activeCardIndex) ?? [];
+        if (page?.settled && page.currentChapterId === chapterId && page.courseKey === session.courseKey && drafts.some(draft => draft.jobId)) {
+          const scan = await runtime.scan(signal).catch(() => undefined);
+          if (signal.aborted) return;
+          const live = readChapterPage(doc);
+          if (scan?.cardReady && live?.frameKey === page.frameKey && live.currentChapterId === chapterId && live.courseKey === page.courseKey) {
+            const finished = new Set(scan.finishedJobIds);
+            if (clearDrafts(chapterId, draft => draft.cardIndex === page.activeCardIndex && finished.has(draft.jobId))) {
+              if (drafts.every(draft => finished.has(draft.jobId))) {
+                session.reviewingDraftChapterId = undefined;
+                resumeCurrent = true;
+              }
+              await persist();
+              if (!signal.aborted && !session.reviewingDraftChapterId) { stopDraftMonitor(); void evaluate().catch(failedToInitialize); return; }
+            }
+          }
+        }
+        await delay(1200, signal);
+      }
+    };
+    void observe().catch(error => { if (!signal.aborted) failedToInitialize(error); });
+  }
+
+  function adoptManualChapter(page: ChapterPageSnapshot): void {
+    if (!session || session.courseKey !== page.courseKey) return;
+    session.anchorId = page.currentChapterId;
+    const picked = manualPick === page.currentChapterId;
+    if (!picked && (session.lastChapterId === undefined || session.lastChapterId === page.currentChapterId
+      || session.expectedChapterId === page.currentChapterId)) return;
+    manualPick = undefined;
+    stopDraftMonitor();
+    session.expectedChapterId = undefined;
+    session.finished = false;
+    session.reviewingDraftChapterId = session.savedDrafts?.some(draft => draft.chapterId === page.currentChapterId) ? page.currentChapterId : undefined;
+    resumeCurrent = true;
+  }
+
   async function runCard(current: Worker, title: string, work: CardWork): Promise<void> {
     const signal = current.abort.signal;
+    const cardIndex = assertCurrent(current).activeCardIndex;
+    for (const draft of session?.savedDrafts ?? []) {
+      if (current.retryDraftChapterId === current.chapterId || draft.chapterId !== current.chapterId || draft.cardIndex !== cardIndex) continue;
+      work.processed.add(draft.taskKey);
+      if (draft.jobId) work.processedJobs.add(draft.jobId);
+      work.incomplete = true;
+    }
     let deadline = Date.now() + cardDiscoveryTimeout;
     let waitingMessage: string | undefined;
     const replacedQuizDocuments = new Map<string, string>();
@@ -207,7 +307,10 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
         const outstanding = scan.unmatchedJobIds.filter(id => !work.processedJobs.has(id));
         const missingInventory = scan.pendingJobIds === undefined && page.cards.length === 1
           && (chapter?.unfinishedCount ?? 0) > work.processed.size;
-        if (scan.cardReady && !outstanding.length && !missingInventory && !replacedQuizDocuments.size) return;
+        if (scan.cardReady && !outstanding.length && !missingInventory && !replacedQuizDocuments.size) {
+          work.inventoryEmpty = work.processed.size === 0 && scan.pendingJobIds?.length === 0;
+          return;
+        }
         const message = replacedQuizDocuments.size ? '等待章节测验的新页面加载。'
           : outstanding.length ? `等待当前卡片的 ${outstanding.length} 个任务点加载。` : '等待当前卡片的课程内容和任务点清单加载。';
         if (Date.now() >= deadline) {
@@ -228,17 +331,50 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       if (target.type === 'chapter-test') {
         emit({ phase: 'running', running: true, message: '正在等待章节测验题目就绪。', taskType: target.type });
         const outcome = await handleChapterTest(target, { runId: current.runId, signal, preferences: { ...preferences },
-          startedByUser: session?.startedByUser === true, discoveryDeadline: deadline });
+          startedByUser: session?.startedByUser === true, discoveryDeadline: deadline,
+          async findReloadedQuiz(probeSignal) {
+            assertCurrent(current);
+            const live = await runtime.scan(probeSignal);
+            assertCurrent(current);
+            if (!live.cardReady) return undefined;
+            const matches = live.targets.filter(task => task.type === 'chapter-test' && task.key === target.key && task.jobId === target.jobId);
+            const replacement = matches.length === 1 ? matches[0] : undefined;
+            if (replacement?.documentId && replacement.documentId !== target.documentId) return replacement;
+          },
+        });
         assertCurrent(current);
         if (outcome.frameChangedBeforeAnswer && Date.now() < deadline) {
           replacedQuizDocuments.set(target.key, target.documentKey);
           continue;
         }
-        if (outcome.status === 'attention') throw new Attention(outcome.message || '当前章节测验需要手动处理。');
+        if (outcome.status === 'attention') {
+          if (outcome.draftSaveUnconfirmed && await waitForDirectoryCompletion(current, draftConfirmationWait)) {
+            markProcessed(target);
+            emit({ message: '平台目录已确认本章节完成，继续后续章节。', taskType: target.type });
+            continue;
+          }
+          throw new Attention(outcome.message || '当前章节测验需要手动处理。');
+        }
         if (outcome.chapterIncomplete || outcome.status === 'skipped') {
           work.incomplete = true;
-          recordSkip(`${title}：${target.title || '章节测验'}（${outcome.chapterIncomplete ? '已保存、待提交' : '需手动完成'}）`);
+          const label = `${title}：${target.title || '章节测验'}`;
+          const suffix = outcome.chapterIncomplete ? draftPendingSuffix : '（需手动完成）';
+          const skipLabel = `${label.slice(0, 500 - suffix.length)}${suffix}`;
+          recordSkip(skipLabel);
+          if (outcome.chapterIncomplete && session) {
+            const uncredited = session.pendingDraftCredit ??= [];
+            if (!uncredited.includes(current.chapterId)) uncredited.push(current.chapterId);
+            const drafts = session.savedDrafts ??= [];
+            const previous = drafts.find(draft => draft.chapterId === current.chapterId && draft.cardIndex === cardIndex && draft.taskKey === target.key);
+            if (previous) previous.label = skipLabel;
+            else drafts.push({ chapterId: current.chapterId, cardIndex, jobId: target.jobId, taskKey: target.key, label: skipLabel });
+            await persist();
+            assertCurrent(current);
+          }
           emit({ message: outcome.message, taskType: target.type });
+        } else if (clearDrafts(current.chapterId, draft => draft.cardIndex === cardIndex && draft.taskKey === target.key)) {
+          await persist();
+          assertCurrent(current);
         }
         markProcessed(target);
         continue;
@@ -295,6 +431,15 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     return assertCurrent(current, false).chapters.find(value => value.id === current.chapterId);
   }
 
+  async function waitForDirectoryCompletion(current: Worker, timeout: number): Promise<boolean> {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (currentChapter(current)?.completed) return true;
+      await delay(Math.min(250, Math.max(0, deadline - Date.now())), current.abort.signal);
+    }
+    return Boolean(currentChapter(current)?.completed);
+  }
+
   async function refreshDirectory(current: Worker, incomplete: boolean): Promise<{ updated: boolean; error?: string }> {
     current.stage = 'confirming';
     const before = currentChapter(current);
@@ -331,7 +476,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (page.cardCount !== page.cards.length) throw new Attention('章节卡片目录尚未完整加载，请等待或刷新页面后继续。');
     const cards = page.cards.map(card => ({
       index: card.index,
-      work: { processed: new Set<string>(), processedJobs: new Set<string>(), incomplete: false },
+      work: { processed: new Set<string>(), processedJobs: new Set<string>(), incomplete: false, inventoryEmpty: false },
     }));
     async function runCards(): Promise<void> {
       for (const card of cards) {
@@ -341,14 +486,15 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       }
     }
     const incomplete = () => cards.some(card => card.work.incomplete);
+    const noPendingTasks = () => currentChapter(current)?.unfinishedCount === 0 && cards.every(card => card.work.inventoryEmpty);
     await runCards();
-    const first = await refreshDirectory(current, incomplete());
-    if (!currentChapter(current)?.completed && !incomplete()) {
+    const first = noPendingTasks() ? { updated: true } : await refreshDirectory(current, incomplete());
+    if (!currentChapter(current)?.completed && !incomplete() && !noPendingTasks()) {
       emit({ phase: 'waiting', running: true, message: '正在复核当前章节是否还有待处理的任务点。', taskType: undefined });
       await runCards();
-      const second = await refreshDirectory(current, incomplete());
+      const second = noPendingTasks() ? { updated: true } : await refreshDirectory(current, incomplete());
       const verified = currentChapter(current);
-      if (!verified?.completed && !incomplete()) {
+      if (!verified?.completed && !incomplete() && !noPendingTasks()) {
         if (!first.updated && !second.updated) {
           throw new Attention(second.error || first.error || '平台目录刷新尚未确认，请检查网络后继续学习。');
         }
@@ -359,6 +505,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       }
     }
     if (!session) throw interrupted();
+    if (currentChapter(current)?.completed) confirmDraftChapter(current.chapterId);
     if (!session.visited.includes(current.chapterId)) {
       session.visited.push(current.chapterId);
       if (currentChapter(current)?.completed) session.completed += 1;
@@ -386,9 +533,9 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       let selected: string | undefined;
       if (session?.expectedChapterId && session.expectedChapterId !== page.currentChapterId) selected = session.expectedChapterId;
       else if (takeCurrent || !isNew) {
+        // A reload, resume or manual chapter pick always starts at the open chapter.
         const chapter = page.chapters.find(value => value.id === page.currentChapterId);
-        selected = !chapter?.completed && !session?.visited.includes(page.currentChapterId)
-          ? page.currentChapterId : nextChapter(page, page.currentChapterId);
+        selected = chapter?.completed ? nextChapter(page, page.currentChapterId) : page.currentChapterId;
       } else selected = nextChapter(page);
       while (selected) {
         assertCurrent(current, false);
@@ -430,21 +577,65 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (!isEnabled()) { emit({ phase: 'disabled', running: false, message: '章节学习已关闭。', taskType: undefined }); return; }
     const page = readChapterPage(doc);
     if (!page) { emit({ phase: 'unsupported', running: false, message: '请打开课程章节详情页，等待目录加载。', taskType: undefined }); return; }
+    if (!page.settled) { emit({ phase: 'waiting', running: false, message: '等待章节页面切换完成。' }); return; }
     emit({ chapterTitle: page.chapterTitle });
     let isNew = false;
+    const resumingReload = pendingReload;
     if (!session || session.courseKey !== page.courseKey || freshStart) {
+      stopDraftMonitor();
       const restored = freshStart ? undefined : await runtime.readSession(page.courseKey);
       if (disposed || pageHidden || revision !== evaluation || worker || !isEnabled()) return;
-      session = restored?.courseKey === page.courseKey ? { ...restored, visited: [...restored.visited], skipped: [...restored.skipped] } : newSession(page);
+      pendingReload = false;
+      session = restored?.courseKey === page.courseKey
+        ? { ...restored, visited: [...restored.visited], skipped: [...restored.skipped], savedDrafts: restored.savedDrafts?.slice() }
+        : newSession(page);
       session.startMode ??= preferences.startMode;
+      session.pendingDraftCredit ??= [...new Set(session.savedDrafts?.map(draft => draft.chapterId))];
       isNew = !restored;
       freshStart = false;
+      if (restored && resumingReload && (!restored.paused || restored.finished)) {
+        // A reload keeps this round and continues from the chapter that is open now.
+        resumeCurrent = true;
+        session.paused = false;
+        session.finished = false;
+        locallyPaused = false;
+      }
     }
-    if (userStartRequested) { session.startedByUser = true; userStartRequested = false; }
-    if (explicitResume) { session.paused = false; session.finished = false; locallyPaused = false; explicitResume = false; }
+    pendingReload = false;
+    const previousReview = session.reviewingDraftChapterId;
+    adoptManualChapter(page);
+    const changedChapter = session.lastChapterId !== page.currentChapterId;
+    session.lastChapterId = page.currentChapterId;
+    if (userStartRequested) {
+      session.startedByUser = true; userStartRequested = false;
+      retryDraftChapterId = session.reviewingDraftChapterId === page.currentChapterId ? page.currentChapterId : undefined;
+    }
+    if (explicitResume) {
+      session.paused = false; session.finished = false; locallyPaused = false; explicitResume = false;
+      session.reviewingDraftChapterId = undefined; session.expectedChapterId = undefined;
+      stopDraftMonitor();
+    }
+    const completedDrafts = page.chapters.filter(chapter => chapter.completed && session?.pendingDraftCredit?.includes(chapter.id));
+    for (const chapter of completedDrafts) confirmDraftChapter(chapter.id);
+    if (session.reviewingDraftChapterId === page.currentChapterId && page.chapters.some(chapter => chapter.id === page.currentChapterId && chapter.completed)) {
+      session.reviewingDraftChapterId = undefined;
+      stopDraftMonitor();
+      resumeCurrent = true;
+    }
     if (locallyPaused) session.paused = true;
-    if (session.paused) { emit({ phase: 'paused', running: false, message: '章节学习已暂停，点击继续可恢复。', taskType: undefined }); return; }
-    if (session.finished) { emit({ phase: 'complete', running: false, message: '本轮学习已结束。', taskType: undefined }); return; }
+    if (!session.paused && session.reviewingDraftChapterId === page.currentChapterId) {
+      if (changedChapter || previousReview !== session.reviewingDraftChapterId || completedDrafts.length) await persist();
+      if (disposed || pageHidden || revision !== evaluation || !isEnabled()) return;
+      emit({ phase: 'draft-review', running: false, taskType: 'chapter-test', message: '正在查看已暂存的测验。可手动补答，或点击「继续学习」按当前设置重试。' });
+      monitorDraft(page.currentChapterId);
+      return;
+    }
+    if (session.paused || session.finished) {
+      if (changedChapter || previousReview !== session.reviewingDraftChapterId || completedDrafts.length) void persist().catch(failedToInitialize);
+      if (session.paused) emit({ phase: 'paused', running: false, message: '章节学习已暂停，点击继续可恢复。', taskType: undefined });
+      else emit({ phase: 'complete', running: false, message: '本轮学习已结束。', taskType: undefined });
+      return;
+    }
     session.runId = crypto.randomUUID();
     await persist();
     if (disposed || pageHidden || revision !== evaluation || worker || !isEnabled()) return;
@@ -454,7 +645,8 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       void evaluate();
       return;
     }
-    const current: Worker = { abort: new AbortController(), runId: session.runId, chapterId: latest.currentChapterId, frameKey: latest.frameKey, stage: 'loading' };
+    const current: Worker = { abort: new AbortController(), runId: session.runId, chapterId: latest.currentChapterId, frameKey: latest.frameKey, stage: 'loading', retryDraftChapterId };
+    retryDraftChapterId = undefined;
     worker = current;
     const takeCurrent = resumeCurrent;
     resumeCurrent = false;
@@ -473,7 +665,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       const manualChapter = page.currentChapterId !== worker.chapterId
         && !(worker.stage === 'navigation' && page.currentChapterId === worker.expectedChapterId);
       const replacedCard = ['scan', 'task'].includes(worker.stage) && page.frameKey !== worker.frameKey;
-      if (manualChapter || replacedCard || page.courseKey !== session?.courseKey) {
+      if (manualChapter || replacedCard || manualPick === page.currentChapterId || page.courseKey !== session?.courseKey) {
         cancelWorker();
         if (session) { session.expectedChapterId = undefined; session.finished = false; void persist().catch(() => {}); }
         resumeCurrent = true;
@@ -485,11 +677,24 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
   function failedToInitialize(error: unknown): void {
     evaluation += 1;
     cancelWorker();
+    stopDraftMonitor();
     locallyPaused = true;
     if (session) { session.paused = true; session.expectedChapterId = undefined; void persist().catch(() => {}); }
     emit({ phase: 'error', running: false, message: error instanceof Error ? error.message : '无法读取章节学习设置。', taskType: undefined });
   }
 
+  const onChapterClick = (event: MouseEvent) => {
+    if (!event.isTrusted) return;
+    const target = event.target as Element | null;
+    const row = target?.closest?.('#coursetree .posCatalog_select');
+    if (!row || row.matches('[disabled],.locked,.lock')) return;
+    const id = row.id.slice(3);
+    if (session?.savedDrafts?.some(draft => draft.chapterId === id)) {
+      manualPick = id;
+      if (readChapterPage(doc)?.currentChapterId === id) domChanged();
+    } else manualPick = undefined;
+  };
+  doc.addEventListener('click', onChapterClick, true);
   const unobserve = observeChapterPage(doc, domChanged);
   const unsubscribePreferences = runtime.subscribePreferences(next => {
     preferenceRevision += 1;
@@ -506,7 +711,7 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     return evaluate();
   }).catch(failedToInitialize);
 
-  const pagehide = () => { pageHidden = true; evaluation += 1; cancelWorker(); clearNotice(); };
+  const pagehide = () => { pageHidden = true; evaluation += 1; cancelWorker(); stopDraftMonitor(); clearNotice(); };
   const pageshow = (event: PageTransitionEvent) => {
     const restoring = pageHidden || event.persisted;
     pageHidden = false;
@@ -523,7 +728,8 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       if (disposed || !isEnabled()) return;
       userStartRequested = true;
       clearNotice();
-      if (session && (session.finished || session.startMode !== preferences.startMode)) freshStart = true;
+      if (session && !session.reviewingDraftChapterId && (session.finished || session.startMode !== preferences.startMode)) freshStart = true;
+      if (session?.reviewingDraftChapterId) session.startMode = preferences.startMode;
       locallyPaused = false;
       explicitResume = true;
       resumeCurrent = Boolean(session && !freshStart);
@@ -534,7 +740,8 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       evaluation += 1;
       locallyPaused = true;
       cancelWorker();
-      if (session) { session.paused = true; session.expectedChapterId = undefined; void persist().catch(failedToInitialize); }
+      stopDraftMonitor();
+      if (session) { session.paused = true; session.finished = false; session.expectedChapterId = undefined; void persist().catch(failedToInitialize); }
       clearNotice();
       explicitResume = false;
       emit({ phase: isEnabled() ? 'paused' : 'disabled', running: false, message: '章节学习已暂停。', taskType: undefined });
@@ -542,12 +749,11 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     settingsChanged() {
       const next = isEnabled();
       evaluation += 1;
-      if (!next) { cancelWorker(); clearNotice(); emit({ phase: 'disabled', running: false, message: '章节学习已关闭。', taskType: undefined }); }
+      if (!next) { cancelWorker(); stopDraftMonitor(); clearNotice(); emit({ phase: 'disabled', running: false, message: '章节学习已关闭。', taskType: undefined }); }
       else {
-        if (!enabled) {
-          explicitResume = true;
-          locallyPaused = false;
-          if (session && (session.finished || session.startMode !== preferences.startMode)) freshStart = true;
+        if (!enabled && session && !locallyPaused && !session.paused && !session.reviewingDraftChapterId) {
+          if (session.finished || session.startMode !== preferences.startMode) freshStart = true;
+          else resumeCurrent = true;
         }
         void evaluate().catch(failedToInitialize);
       }
@@ -568,8 +774,10 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       disposed = true;
       evaluation += 1;
       cancelWorker();
+      stopDraftMonitor();
       clearNotice();
       unobserve();
+      doc.removeEventListener('click', onChapterClick, true);
       unsubscribePreferences();
       doc.defaultView?.removeEventListener('pagehide', pagehide);
       doc.defaultView?.removeEventListener('pageshow', pageshow);

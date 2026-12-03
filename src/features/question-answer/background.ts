@@ -1,10 +1,13 @@
 import { isSupportedContent } from '../../core/background-context';
 import { readStoredSettings } from '../toolbox-settings/background';
-import { isAnswerPageCommand, isAnswerPageResult } from './protocol';
+import { isAnswerPageCommand, isAnswerPageResult, isFinishStartedAt } from './protocol';
 import { canUseQuestionAnswerOperation } from './permissions';
 import { ANSWER_FRAME_PORT, type AnswerPageCommand, type AnswerPageResult, type QuestionPageSnapshot } from './types';
 
-interface Pending { resolve(result: AnswerPageResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+interface Pending {
+  resolve(result: AnswerPageResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>;
+  sentAt: number; onStarted?: (startedAt: number) => void;
+}
 interface Peer {
   port: chrome.runtime.Port; frameId: number; documentId?: string; snapshot?: QuestionPageSnapshot;
   pending: Map<string, Pending>; epoch: number; heartbeat?: ReturnType<typeof setInterval>;
@@ -35,15 +38,20 @@ export function installQuestionAnswerBroker(): void {
       catch { fail(peer); }
     }, 15000);
   };
-  const request = (peer: Peer, command: AnswerPageCommand): Promise<AnswerPageResult> => new Promise((resolve, reject) => {
+  const request = (peer: Peer, command: AnswerPageCommand, onStarted?: Pending['onStarted']): Promise<AnswerPageResult> => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
+    const sentAt = Date.now();
+    const timeout = command.action === 'finish-feedback' ? (command.phase === 'read' ? 7000 : 2000)
+      : command.action === 'finish' ? 45000 : command.action === 'images' ? 35000 : command.action === 'inspect' ? 20000 : 8000;
     const timer = setTimeout(() => {
       peer.pending.delete(id);
       idle(peer);
-      try { peer.port.postMessage({ kind: 'page-request', id: crypto.randomUUID(), command: { action: 'cancel' } }); } catch { /* Disconnected. */ }
+      if (command.action !== 'finish-feedback') {
+        try { peer.port.postMessage({ kind: 'page-request', id: crypto.randomUUID(), command: { action: 'cancel' } }); } catch { /* Disconnected. */ }
+      }
       reject(new Error('题目页面操作超时，已停止，请检查页面后重试。'));
-    }, command.action === 'finish' ? 45000 : command.action === 'images' ? 35000 : command.action === 'inspect' ? 20000 : 8000);
-    peer.pending.set(id, { resolve, reject, timer });
+    }, timeout);
+    peer.pending.set(id, { resolve, reject, timer, sentAt, onStarted });
     keepAlive(peer);
     try { peer.port.postMessage({ kind: 'page-request', id, command }); }
     catch { clearTimeout(timer); peer.pending.delete(id); idle(peer); reject(new Error('题目框架无法连接。')); }
@@ -83,6 +91,15 @@ export function installQuestionAnswerBroker(): void {
         if (relevant(peer)) { peer.snapshot = undefined; changed(peers); }
         return;
       }
+      if (message.kind === 'finish-started' && isFinishStartedAt(message.startedAt)) {
+        const pending = peer.pending.get(message.id);
+        if (pending?.onStarted && message.startedAt >= pending.sentAt && message.startedAt <= Date.now()) {
+          const onStarted = pending.onStarted;
+          pending.onStarted = undefined;
+          onStarted(message.startedAt);
+        }
+        return;
+      }
       if (message.kind === 'page-result' && isAnswerPageResult(message.result)) {
         const pending = peer.pending.get(message.id);
         if (pending) { clearTimeout(pending.timer); peer.pending.delete(message.id); idle(peer); pending.resolve(message.result); }
@@ -109,22 +126,52 @@ export function installQuestionAnswerBroker(): void {
         }
         if (message.operation !== 'page' || !Number.isSafeInteger(message.frameId) || !isAnswerPageCommand(message.command)) throw new Error('无效的答题命令。');
         const command = message.command;
+        if (command.action === 'finish-feedback') throw new Error('无效的答题命令。');
         if (command.action !== 'cancel' && !canUseQuestionAnswerOperation(await readStoredSettings(), command.action)) {
           throw new Error(command.action === 'inspect' || command.action === 'read' ? '请先开启题目提取或批量答题。' : '批量答题已关闭。');
         }
         checkOwner();
         const target = peers.get(message.frameId as number);
         if (!target || target.documentId !== message.documentId) throw new Error('题目框架已更换，请重新扫描。');
-        if (command.action !== 'inspect' && command.action !== 'cancel') {
+        const checkTarget = () => {
+          if (peers.get(target.frameId) !== target) throw new Error('题目框架已更换，请重新扫描。');
+          if (command.action === 'inspect' || command.action === 'cancel') return;
           if (!target.snapshot || target.snapshot.documentKey !== command.documentKey || target.snapshot.scopeKey !== command.scopeKey) throw new Error('题目已离开当前答题范围。');
           if ('key' in command && !target.snapshot.questions.some(question => question.key === command.key && question.fingerprint === command.fingerprint)) throw new Error('题目内容已变化，请重新扫描。');
           if (command.action === 'finish' && target.snapshot.scene !== 'chapter-test') throw new Error('自动保存或提交只用于章节测验联动。');
+        };
+        const requestTarget = async (onStarted?: Pending['onStarted']) => {
+          checkOwner();
+          checkTarget();
+          const result = await request(target, command, onStarted);
+          checkOwner();
+          if (peers.get(target.frameId) !== target) throw new Error('题目页面已更换，旧结果已丢弃。');
+          if (result.snapshot) target.snapshot = result.snapshot;
+          return result;
+        };
+        if (command.action !== 'finish' || target === peer) return requestTarget();
+
+        checkTarget();
+        const watch = { action: 'finish-feedback', token: crypto.randomUUID(), policy: command.policy } as const;
+        try {
+          let watching = false;
+          try { watching = (await request(peer, { ...watch, phase: 'watch' })).ok; }
+          catch { /* An unavailable shell watcher leaves the native finish path in charge. */ }
+          let startedAt: number | undefined;
+          try { return await requestTarget(watching ? time => { startedAt = time; } : undefined); }
+          catch (error) {
+            checkOwner();
+            if (startedAt === undefined || peers.get(target.frameId) === target) throw error;
+            // A navigation can close the child port after the native action. Only the original
+            // watcher's fresh feedback may confirm it. The command is never sent again here.
+            const feedback = await request(peer, { ...watch, phase: 'read', startedAt }).catch(() => undefined);
+            checkOwner();
+            if (!feedback?.ok || feedback.outcome !== (command.policy === 'save' ? 'saved' : 'submitted')) throw error;
+            return { ...feedback, confirmedAfterReload: true };
+          }
+        } finally {
+          if (peers.get(0) === peer) void request(peer, { ...watch, phase: 'clear' }).catch(() => {});
         }
-        const result = await request(target, command);
-        checkOwner();
-        if (peers.get(target.frameId) !== target) throw new Error('题目页面已更换，旧结果已丢弃。');
-        if (result.snapshot) target.snapshot = result.snapshot;
-        return result;
       };
       void execute().then(result => {
         if (peers.get(0) === peer) port.postMessage({ kind: 'response', id: message.id, result });

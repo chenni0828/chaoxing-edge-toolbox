@@ -112,7 +112,8 @@ function install(): void {
         resolveVideoQuiz: createVideoQuizResolver(() => answerEnabled() && isFeatureEnabled(settings, 'ai-answer'), waitBeforeFill),
         chapterTestHandler: async (target, context) => {
           if (context.preferences.chapterAnswer === false) return { status: 'skipped', message: '章节测验自动答题已关闭，需手动完成。' };
-          return answer.runChapter(target, context.signal, context.preferences.chapterAnswerFinish ?? 'save', context.discoveryDeadline);
+          return answer.runChapter(target, context.signal, context.preferences.chapterAnswerFinish ?? 'save', context.discoveryDeadline,
+            context.findReloadedQuiz, context.preferences.chapterAnswerSkipUnknown !== false);
         },
       });
       ai = createAiAnswerController({

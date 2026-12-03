@@ -23,7 +23,7 @@ interface AnswerRowView {
   element: HTMLLIElement; title: HTMLElement; phase: HTMLElement; stem: HTMLElement; message: HTMLElement;
   source: HTMLElement; tags: HTMLElement; preview: HTMLDetailsElement; text: HTMLElement; content: HTMLElement; current: HTMLElement; currentBlock: HTMLElement; contentKey: string; resultMode?: string;
   review: HTMLElement; reviewHeading: HTMLElement; reviewSuggestionBlock: HTMLElement; reviewSuggestion: HTMLElement; reviewReason: HTMLElement;
-  retry: HTMLButtonElement; replace: HTMLButtonElement; confirm: HTMLElement; confirmButton: HTMLButtonElement;
+  retry: HTMLButtonElement; force: HTMLButtonElement; replace: HTMLButtonElement; confirm: HTMLElement; confirmButton: HTMLButtonElement;
 }
 
 const phaseLabels: Record<QuestionAnswerState['phase'], string> = {
@@ -179,6 +179,12 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   function clearConfirmation(): void { confirmingId = ''; confirmingRevision = ''; }
   function canAct(): boolean { return Boolean(settings && isFeatureEnabled(settings, 'question-answer') && !saving && !state.running && !state.sourceSaving); }
   function canAnswer(): boolean { return canAct() && dependencies.canRun?.() !== false && Boolean(answerSourceNotice(state).first); }
+  function forceUnavailable(): string {
+    if (!state.source || state.source === 'bank') return '请先选择「仅 AI」或「言溪优先，AI 补充」。';
+    const api = state.sources?.ai;
+    if (!api?.enabled || !api.configured || !api.authorized) return '请先开启 AI 作答并配置、授权模型接口。';
+    return canAct() && dependencies.canRun?.() !== false && !state.previewing && !state.previewStale ? '' : '请等待当前操作结束并核对题目页面。';
+  }
   function currentRow(id: string): AnswerRow | undefined { return state.rows.find(row => row.id === id); }
   function selectedRow(): AnswerRow | undefined { return currentRow(state.selectedId ?? '') ?? currentRow(localSelectedId) ?? state.rows[0]; }
   function canExtract(): boolean { return Boolean(settings && isFeatureEnabled(settings, zjoocTest ? 'question-answer' : 'question-extract')); }
@@ -252,8 +258,9 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     review.append(reviewHeading, reviewSuggestionBlock, reviewReason);
     const rowActions = createElement('div', 'answer-result-actions');
     const retry = button('重试本题', 'retry');
+    const force = button('AI 强答本题', 'force');
     const replace = button('重新生成并覆盖', 'replace');
-    rowActions.append(retry, replace);
+    rowActions.append(retry, force, replace);
     const confirm = createElement('div', 'answer-replace-confirm');
     confirm.setAttribute('role', 'group');
     confirm.setAttribute('aria-label', '确认覆盖本题已有答案');
@@ -267,6 +274,12 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       clearConfirmation();
       localError = '';
       dependencies.answer.retry(id);
+    }, { signal });
+    force.addEventListener('click', () => {
+      if (force.hidden || forceUnavailable()) return;
+      clearConfirmation();
+      localError = '';
+      dependencies.answer.forceAnswer?.(id);
     }, { signal });
     replace.addEventListener('click', () => {
       const row = currentRow(id);
@@ -288,7 +301,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     return {
       element, title, phase: rowPhase, stem, message: rowMessage, source: answerSource, tags, preview, text, content,
       current, currentBlock, contentKey: '', review, reviewHeading, reviewSuggestionBlock, reviewSuggestion, reviewReason,
-      retry, replace, confirm, confirmButton,
+      retry, force, replace, confirm, confirmButton,
     };
   }
 
@@ -410,8 +423,19 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       view.tags.hidden = !view.tags.textContent;
       view.preview.hidden = !row.text && row.phase !== 'querying';
       view.text.textContent = row.text || (row.phase === 'querying' ? '正在获取答案…' : '');
-      view.retry.hidden = !settings || !isFeatureEnabled(settings, 'question-answer') || Boolean(row.readOnly) || ['pending', 'querying', 'unsupported'].includes(row.phase);
-      view.retry.disabled = !canAnswer();
+      const chapterQuestion = state.papers?.some(paper => paper.scene === 'chapter-test' && !paper.complete && paper.rowIds.includes(row.id));
+      view.force.hidden = !chapterQuestion || !settings || !isFeatureEnabled(settings, 'question-answer') || !dependencies.answer.forceAnswer
+        || !(row.target.question.textRecognition || !row.target.question.supported || ['unsupported', 'needs-review', 'error'].includes(row.phase));
+      view.force.title = forceUnavailable();
+      view.force.disabled = Boolean(view.force.title);
+      const regularRetry = !row.readOnly && row.target.question.supported && !['pending', 'querying', 'unsupported'].includes(row.phase);
+      view.retry.hidden = !settings || !isFeatureEnabled(settings, 'question-answer') || (!regularRetry && view.force.hidden);
+      view.retry.disabled = !regularRetry || !canAnswer();
+      view.retry.title = !regularRetry && !view.force.hidden ? '常规答题无法处理当前题目，可使用 AI 强答或手填。' : '';
+      if (!view.force.hidden && (state.source === 'bank' || !state.source)) {
+        view.message.hidden = false;
+        view.message.textContent = [view.message.textContent, view.force.title].filter(Boolean).join(' ');
+      }
       view.replace.hidden = !settings || !isFeatureEnabled(settings, 'question-answer') || Boolean(row.readOnly) || !['existing', 'filled', 'needs-review'].includes(row.phase);
       view.replace.disabled = !canAnswer();
       view.confirm.hidden = confirmingId !== row.id;

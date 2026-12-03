@@ -7,13 +7,14 @@ export class QuestionAiAnswerError extends Error {
   constructor(message: string) { super(message); this.name = 'QuestionAiAnswerError'; }
 }
 
-export function buildQuestionAnswerMessages(prepared: PreparedQuestion, config: ApiConfig): ChatMessage[] {
+export function buildQuestionAnswerMessages(prepared: PreparedQuestion, config: ApiConfig, force = false): ChatMessage[] {
   const question = prepared.question;
   if (question.textRecognition?.status === 'pending') throw new QuestionAiAnswerError('本页文字仍在识别，请稍候重新读取。');
-  if (prepared.images.length !== question.images.length) throw new QuestionAiAnswerError('图片未完整准备，已停止 AI 作答，未降级为纯文本。');
-  if (question.images.length) {
-    if (!config.supportsImages) throw new QuestionAiAnswerError('当前模型未启用图片输入能力，图片题未交给 AI 猜答。请在 API 设置中确认模型能力。');
-  }
+  const missing = force ? prepared.omittedImages ?? [] : [];
+  if (prepared.images.length + missing.length !== question.images.length) throw new QuestionAiAnswerError('图片未完整准备，已停止 AI 作答，未降级为纯文本。');
+  if (!force && question.images.length && !config.supportsImages) throw new QuestionAiAnswerError('当前模型未启用图片输入能力，图片题未交给 AI 猜答。请在 API 设置中确认模型能力。');
+  const positions = question.images.map((_, index) => index + 1);
+  const attached = config.supportsImages ? positions.filter(position => !missing.includes(position)) : [];
   const replaceImages = (text: string): string => {
     question.images.forEach((url, index) => { text = text.split(url).join(`[图片${index + 1}]`); });
     return text;
@@ -25,14 +26,15 @@ export function buildQuestionAnswerMessages(prepared: PreparedQuestion, config: 
     填写项: question.fields.map(field => ({ id: field.id, ...(field.options ? { options: optionData(field.options) } : {}) })),
     子题: question.children.map(child => ({ id: child.id, stem: replaceImages(child.stem), options: optionData(child.options) })),
     ...(question.program ? { 编程语言: question.program.language } : {}),
-    图片顺序: question.images.map((_, index) => `[图片${index + 1}]`),
+    图片顺序: attached.map(index => `[图片${index}]`),
+    ...(force ? { 缺失图片: positions.filter(index => !attached.includes(index)) } : {}),
     ...(question.textRecognition ? { 文字识别: {
       状态: question.textRecognition.status, 未识别字数: question.textRecognition.unresolvedCount,
       原字符说明: '以下为未识别位置的页面原始字符编码，可能是乱码，不代表页面可见的正确文字；按正文缺字标记的读取顺序提供。',
       未识别原字符: question.textRecognition.unresolved,
     } } : {}),
   });
-  const content: string | ChatContentPart[] = prepared.images.length
+  const content: string | ChatContentPart[] = attached.length
     ? [{ type: 'text', text: prompt }, ...prepared.images.map(url => ({ type: 'image_url' as const, image_url: { url } }))]
     : prompt;
   return [
@@ -44,35 +46,45 @@ export function buildQuestionAnswerMessages(prepared: PreparedQuestion, config: 
       'line 返回 {"matches":["第1填写项对应的选项id",...]}，顺序和填写项一致，每项从该填写项的选项中选择。',
       'fill 和 reader 返回 {"children":[{"id":"子题id","choices":["该子题的选项id"]},...]}，必须包含每一个子题。',
       'program 返回 {"code":"完整源代码"}；使用题目给出的编程语言，输出完整可提交的源文件（包含必要的头文件、main 或题目要求的入口），不要只给片段；JSON 字符串内换行用 \\n 转义；不要使用 Markdown 围栏。',
-      '〔此处 N 字未识别〕表示缺失文字；保留已识别信息，仅在现有题干、选项及上下文足以确定答案时作答，不要把页面原始字符编码当作正确原文。',
-      '无法根据已提供信息确定答案时返回 {"unanswerable":true}，不要猜测无法辨认的图片或补造缺失内容。',
+      '〔此处 N 字未识别〕表示缺字，页面原始编码不是可读原文。',
+      force ? (!question.supported && !question.forceWritable
+        ? '本题需要手填。依据现有题干、选项与附图作最佳判断。即使信息不全，也给出明确的选项或答案正文，返回 {"suggestion":"可直接使用的答案"}。'
+        : '本题要求尽力作答。信息不足时也请给出最佳判断，使用实际存在的选项 id 或依次填写每一空，返回对应题型的答案对象。')
+        : '无法根据已提供信息确定答案时返回 {"unanswerable":true}，不要猜测无法辨认的图片或补造缺失内容。',
     ].join('\n') },
     { role: 'user', content },
   ];
 }
 
-export function parseQuestionAiAnswer(prepared: PreparedQuestion, text: string): AnswerResult {
+export function parseQuestionAiAnswer(prepared: PreparedQuestion, text: string, force = false): AnswerResult {
   const value = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1').trim();
   let raw: unknown;
-  try { raw = JSON.parse(value); } catch { throw new QuestionAiAnswerError('AI 未返回可解析的 JSON 答案，已暂停；请检查模型输出后手动重试。'); }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new QuestionAiAnswerError('AI 答案结构无效，未填入。');
+  try { raw = JSON.parse(value); } catch {
+    if (!force) throw new QuestionAiAnswerError('AI 未返回可解析的 JSON 答案，已暂停；请检查模型输出后手动重试。');
+    raw = value;
+  }
+  if (!raw || (!force && (typeof raw !== 'object' || Array.isArray(raw)))) throw new QuestionAiAnswerError('AI 答案结构无效，未填入。');
   if ((raw as { unanswerable?: unknown }).unanswerable === true) {
     return { status: 'no-answer', source: 'ai', text, message: 'AI 无法可靠确定本题答案，已保留待核对。' };
   }
-  const answer = normalizeAnswer(prepared.question, raw);
+  if (force && !prepared.question.supported && !prepared.question.forceWritable) {
+    const suggestion = typeof raw === 'string' ? raw : (raw as { suggestion?: unknown }).suggestion;
+    if (typeof suggestion === 'string' && suggestion.trim()) return { status: 'answer', source: 'ai', text: suggestion.trim(), message: 'AI 已给出答案，请在页面手填。' };
+  }
+  const answer = normalizeAnswer(prepared.question, raw, force);
   return { status: answer ? 'answer' : 'no-answer', source: 'ai', text,
     ...(answer ? { answer } : { message: 'AI 答案未通过题型或选项核对，未填入。' }) };
 }
 
 export async function generateQuestionAnswer(
-  config: ApiConfig, prepared: PreparedQuestion, signal: AbortSignal, onProgress: (text: string) => void = () => {},
+  config: ApiConfig, prepared: PreparedQuestion, signal: AbortSignal, onProgress: (text: string) => void = () => {}, force = false,
 ): Promise<AnswerResult> {
-  const messages = buildQuestionAnswerMessages(prepared, config);
+  const messages = buildQuestionAnswerMessages(prepared, config, force);
   const redact = (value: string) => {
     for (const secret of [config.apiKey, encodeURIComponent(config.apiKey)]) if (secret) value = value.split(secret).join('[已隐藏]');
     return value;
   };
   const text = redact(await requestChatCompletion(config, messages, signal, value => onProgress(redact(value))));
   if (signal.aborted) throw new QuestionAiAnswerError('已取消生成。');
-  return parseQuestionAiAnswer(prepared, text);
+  return parseQuestionAiAnswer(prepared, text, force);
 }

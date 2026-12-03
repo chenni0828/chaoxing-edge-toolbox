@@ -84,24 +84,26 @@ async function currentImage(win: Window, root: Element, address: string, signal:
   return dataUrl(win, bytes);
 }
 
-/** All images or an error. Never return a partially illustrated question. */
-export async function prepareQuestionImages(win: Window, root: Element, question: QuestionSnapshot, signal: AbortSignal): Promise<PreparedQuestion> {
+export async function prepareQuestionImages(win: Window, root: Element, question: QuestionSnapshot, signal: AbortSignal, force = false): Promise<PreparedQuestion> {
   if (question.images.length > 16 || new Set(question.images).size !== question.images.length) throw new Error('题目图片数量或编号无效。');
   const images: string[] = [];
+  const omittedImages: number[] = [];
   let total = 0;
   for (const [index, address] of question.images.entries()) {
     try {
       const image = await currentImage(win, root, address, signal);
       aborted(signal);
+      if (total + image.length > MAX_TOTAL_CHARACTERS) throw new Error('本题图片总量超过上限。');
       total += image.length;
-      if (total > MAX_TOTAL_CHARACTERS) throw new Error('本题图片总量超过上限。');
       images.push(image);
     } catch (error) {
       if (signal.aborted && signal.reason?.name !== 'TimeoutError') aborted(signal);
+      if (force && !signal.aborted) { omittedImages.push(index + 1); continue; }
       const reason = signal.aborted ? '读取超时，请稍后重试。' : error instanceof Error ? error.message : '请检查原图是否可读取。';
       throw new Error(`第 ${question.number} 题的图片 ${index + 1} 读取失败。${reason}`, { cause: error });
     }
   }
   aborted(signal);
-  return { question, images, suggestionTitle: question.stem, suggestionOptions: questionOptionsText(question) };
+  return { question, images, suggestionTitle: question.stem, suggestionOptions: questionOptionsText(question),
+    ...(omittedImages.length ? { omittedImages } : {}) };
 }
