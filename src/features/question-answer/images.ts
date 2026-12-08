@@ -32,6 +32,15 @@ function validateDataUrl(win: Window, value: string): string {
   return dataUrl(win, Uint8Array.from(binary, char => char.charCodeAt(0)));
 }
 
+/** Chaoxing's CDN answers star3 paths with a 301 to star4; following it is safe as long as HTTPS and credentials stay intact. */
+function redirectTargetAllowed(response: Response): boolean {
+  if (!response.redirected) return true;
+  try {
+    const final = new URL(response.url);
+    return final.protocol === 'https:' && !final.username && !final.password;
+  } catch { return false; }
+}
+
 async function currentImage(win: Window, root: Element, address: string, signal: AbortSignal): Promise<string> {
   aborted(signal);
   const elements = Array.from(root.querySelectorAll<HTMLImageElement>('img')).filter(image => imageAddress(image) === address);
@@ -58,8 +67,9 @@ async function currentImage(win: Window, root: Element, address: string, signal:
   if (url.protocol !== 'https:' || url.username || url.password) throw new Error('题目图片地址不受支持。');
   let response: Response;
   try {
-    response = await win.fetch(url.href, { signal, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'force-cache' });
+    response = await win.fetch(url.href, { signal, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'follow', cache: 'force-cache' });
   } catch { aborted(signal); throw new Error('无法读取题目图片，请确认图片已加载；未降级为纯文字答题。'); }
+  if (!redirectTargetAllowed(response)) throw new Error('题目图片被重定向到不受支持的地址，未发送该题。');
   if (!response.ok) throw new Error(`图片服务器返回 HTTP ${response.status}。`);
   if (Number(response.headers.get('content-length') ?? '0') > MAX_IMAGE_BYTES) throw new Error('题目图片超过大小上限。');
   // Enforce the cap while receiving; a missing/incorrect Content-Length is not trusted.
