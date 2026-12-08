@@ -307,9 +307,9 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     const controls = root.querySelectorAll('textarea,select,input:not([type=hidden],[type=button],[type=submit],[type=reset]),iframe,[contenteditable]:not([contenteditable=false]),[role=radio],[role=checkbox],[role=textbox],canvas');
     const unmapped = Array.from(controls).some(node =>
       !texts.some(field => field.element === node || field.editor?.iframe === node || field.editor?.body === node)
-      && !choices.some(choice => choice.input === node || choice.element === node)
+      && !choices.some(choice => choice.input === node || choice.element === node || choice.state === node)
       && !matches.some(field => field.element === node)
-      && !children.some(child => child.choices.some(choice => choice.element === node || choice.input === node)));
+      && !children.some(child => child.choices.some(choice => choice.element === node || choice.input === node || choice.state === node)));
     if (mapped && !unmapped) snapshot.forceWritable = true;
   }
   // Include original question-only text so different undecoded codes cannot share a placeholder identity.
