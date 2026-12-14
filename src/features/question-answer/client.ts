@@ -13,10 +13,13 @@ import {
 
 export const getAnswerSourcesStatus = (): Promise<AnswerSourcesStatus> => requestExtension('toolbox:question-answer:sources');
 export const saveAnswerSource = (source: AnswerSourceMode): Promise<void> => requestExtension('toolbox:question-answer:select-source', { source });
+export const setBlankAutoSave = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:auto-save-blanks', { enabled });
 
-export function subscribeAnswerSource(listener: () => void): () => void {
+export function subscribeAnswerSource(listener: () => void, onBlankSettingChanged: () => void): () => void {
   const onMessage = (message: { type?: string }, sender: chrome.runtime.MessageSender) => {
-    if (sender.id === chrome.runtime.id && message?.type === 'toolbox:question-answer:source-changed') listener();
+    if (sender.id !== chrome.runtime.id) return;
+    if (message?.type === 'toolbox:question-answer:source-changed') listener();
+    else if (message?.type === 'toolbox:question-answer:auto-save-blanks-changed') onBlankSettingChanged();
   };
   chrome.runtime.onMessage.addListener(onMessage);
   return () => chrome.runtime.onMessage.removeListener(onMessage);

@@ -44,7 +44,8 @@ function optionPrefix(label: string): RegExp {
 
 function plainMarkdownText(value: string): string {
   return value
-    .replace(/!\[([^\]]*)\]\(\s*<?[^)>]+>?\s*\)/g, '$1')
+    // The rich copy uses the original alt, while structured options use numbered labels.
+    .replace(/!\[(?:\\.|[^\]\\])*\]\(\s*(?:<([^<>\r\n]+)>|([^\s()<>]+))\s*\)/g, (_, angled, plain) => ` ${angled ?? plain} `)
     .replace(/\[([^\]]+)\]\(\s*<?[^)>]+>?\s*\)/g, '$1')
     .replace(/```[^\n]*\n?|```/g, '')
     .replace(/[`*_~]/g, '')

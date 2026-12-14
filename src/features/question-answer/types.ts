@@ -6,6 +6,7 @@ export type CompletionPolicy = 'save' | 'submit' | 'stay';
 export const ANSWER_PREFERENCES_KEY = 'toolbox.question-answer.preferences.v1';
 export interface AnswerSourcesStatus {
   selection: AnswerSourceMode | null;
+  autoSaveBlanks?: boolean;
   bank: { configured: boolean; authorized: boolean };
   ai: { configured: boolean; authorized: boolean; enabled: boolean; supportsImages?: boolean };
 }
@@ -63,14 +64,20 @@ export type AnswerPageCommand =
   | { action: 'inspect' }
   | ({ action: 'read' } & QuestionIdentity)
   | ({ action: 'images'; force?: boolean } & QuestionIdentity)
-  | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean; force?: boolean } & QuestionIdentity)
+  | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean; force?: boolean; autoSaveBlanks?: boolean } & QuestionIdentity)
   | { action: 'finish'; documentKey: string; scopeKey: string; policy: 'save' | 'submit';
       expected: Array<{ key: string; fingerprint: string; version: string }> }
   | ({ action: 'finish-feedback'; token: string; policy: 'save' | 'submit' } & (
       { phase: 'watch' | 'clear'; startedAt?: never } | { phase: 'read'; startedAt: number }))
   | { action: 'cancel' };
+export interface BlankSaveResult {
+  /** One-based index within this question, only for fields changed by this write. */
+  field: number;
+  status: 'manual' | 'saved' | 'unavailable' | 'unconfirmed' | 'failed';
+}
 export interface AnswerPageResult {
   ok: boolean; error?: string; warning?: string; snapshot?: QuestionPageSnapshot; control?: AnswerControlSnapshot;
+  blankSaves?: BlankSaveResult[];
   prepared?: PreparedQuestion; outcome?: 'saved' | 'submitted';
   finishUnconfirmed?: true; confirmedAfterReload?: true;
 }
@@ -79,6 +86,7 @@ export interface AnswerRow {
   id: string; target: QuestionTarget; phase: AnswerRowPhase; message: string; text: string;
   source?: AnswerSource; tags?: AnswerResult['tags'];
   currentAnswer?: ApplicableAnswer; readOnly?: boolean;
+  blankSaves?: BlankSaveResult[];
   review?: {
     status: 'suspect' | 'uncertain';
     suggestedAnswer?: ApplicableAnswer;
@@ -102,6 +110,7 @@ export interface QuestionAnswerController {
   getState(): QuestionAnswerState;
   subscribe(listener: (state: QuestionAnswerState) => void): () => void;
   start(): void; stop(): void; retry(id: string, replace?: boolean): void; setSource(source: AnswerSourceMode): void;
+  setAutoSaveBlanks(enabled: boolean): void;
   refreshSources(): void; settingsChanged(): void; dispose(): void;
   preview?(): void; selectQuestion?(id: string): void; followProgress?(): void;
   reviewAnswers?(): void;

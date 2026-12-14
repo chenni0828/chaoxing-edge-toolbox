@@ -1,16 +1,12 @@
 import type { QuestionKind, QuestionOption, QuestionPageSnapshot, QuestionSnapshot } from '../types';
 import { readQuestionTextDetails, type QuestionTextRead } from '../../question-font';
 import { normalizeProgramCode } from '../normalize';
+import { choiceInputs, choiceLetter, choiceState, examChoiceBodies, examChoiceImages, examChoiceParts, excludedQuestionContent } from './chaoxing-choices';
 import { disabled, imageAddress, isPageVisible, normalizeText, signature, visible,
   type AnswerEditor, type ChoiceControl, type MatchControl, type PageInspection, type ProgramControl, type QuestionEntry, type TextControl,
 } from './shared';
 
 const documents = new WeakMap<Document, string>();
-const excludedAreas = 'script,style,noscript,iframe,textarea,input,select,[contenteditable],[role=textbox],.edui-editor,[data-cx-toolbox],#cx-toolbox-root,.stem_answer,.stem_answer2,.studentAnswer,.student-answer,.Py_answer,.mark_answer,.answer-analysis,.answerAnalysis,.analysis,.reference-answer,.colorShallow,.question-type,.question-number,.asFlagBtn';
-const excluded = `${excludedAreas},button`;
-const choiceRows = 'li,.answer_item,.answerItem';
-const choiceLabel = '.before,.answerTag,.option-letter';
-const choiceInputs = 'input[type=radio],input[type=checkbox]';
 
 /** Only question-owned content is read; answer/editing areas are deliberately omitted. */
 type TextReads = Map<Node, QuestionTextRead & { original: string }>;
@@ -23,7 +19,7 @@ function questionText(element: Element, images: string[], omitChoices = false, r
     }
     if (node.nodeType !== 1) return '';
     const current = node as Element;
-    if (current !== element && (current.matches(excluded) || (omitChoices && current.matches('.saveSingleSelect')))) return '';
+    if (current !== element && (current.matches(excludedQuestionContent) || (omitChoices && current.matches('.saveSingleSelect')))) return '';
     if (current.hasAttribute('hidden') || /display\s*:\s*none|visibility\s*:\s*hidden/i.test(current.getAttribute('style') ?? '')) return '';
     if (current.tagName === 'MJX-CONTAINER' || current.tagName === 'MATH') {
       // MathJax SVG output has no readable text nodes; the original TeX is the only faithful source.
@@ -53,52 +49,11 @@ function kindFor(number: number): QuestionKind {
     : [2, 4, 5, 6, 7, 8, 9, 10].includes(number) ? 'completion' : number === 11 ? 'line'
       : number === 14 ? 'fill' : number === 15 ? 'reader' : number === 17 ? 'program' : 'unsupported';
 }
-function ancestorState(element: HTMLElement, root: Element): Element {
-  const row = element.closest(choiceRows);
-  if (row && row !== root && root.contains(row)) return row;
-  const parent = element.parentElement;
-  return parent && parent !== root && parent.querySelectorAll('.answer_p').length <= 1 ? parent : element;
-}
-function examChoiceBoundary(body: Element, root: Element): Element {
-  const row = body.closest(choiceRows);
-  if (row && row !== root && root.contains(row)) return row;
-  const group = body.closest('.answerBg');
-  return group && root.contains(group) ? group : body;
-}
-
-function examChoiceImages(root: Element, bodies: HTMLElement[]): Set<Element> {
-  const images = root.querySelectorAll('img');
-  if (!images.length) return new Set();
-  const rows = bodies.map(body => examChoiceBoundary(body, root));
-  return new Set(Array.from(images).filter(image => {
-    const group = image.closest('.answerBg');
-    if (!(group && root.contains(group)) && !rows.some(row => row.contains(image))) return false;
-    if (image.closest('.questionLi') !== root || image.closest(`${excludedAreas},${choiceLabel},.ri,.wr`) || !visible(image)) return false;
-    // The option itself can be a button or carry the selected-state class.
-    const control = image.closest('button,.saveSingleSelect[data],[class^="check_answer"],[class*=" check_answer"]');
-    return !control || control.matches('.answer_p') || Boolean(control.querySelector('.answer_p'));
-  }));
-}
-
-/** Read the clickable body and its adjacent illustrations in document order. */
-function examChoiceParts(body: HTMLElement, root: Element, remaining: Set<Element>): Element[] {
-  const boundary = examChoiceBoundary(body, root);
-  let scope: Element = body;
-  while (scope !== boundary) {
-    const parent = scope.parentElement!;
-    if (parent.querySelectorAll('.answer_p').length !== 1 || parent.querySelectorAll(choiceInputs).length > 1
-        || parent.querySelectorAll('.saveSingleSelect[data]').length > 1) break;
-    scope = parent;
-  }
-  if (scope === body) return [body];
-  return Array.from(scope.querySelectorAll('.answer_p,img')).filter(part =>
-    part === body || (remaining.has(part) && !body.contains(part)));
-}
 
 function makeChoices(nodes: HTMLElement[], root: Element, images: string[], child = false, reads?: TextReads, remainingImages?: Set<Element>): ChoiceControl[] {
   const used = new Set<Element>();
   return nodes.flatMap((element): ChoiceControl[] => {
-    const state = child ? element : ancestorState(element, root);
+    const state = child ? element : choiceState(element, root);
     if (used.has(state)) return [];
     const index = used.size;
     used.add(state);
@@ -112,9 +67,7 @@ function makeChoices(nodes: HTMLElement[], root: Element, images: string[], chil
       bodyText = value;
       return value.replace(/^\s*[A-Z][.．、:：)）]\s*/, '').trim();
     }).filter(Boolean).join(' ');
-    const letter = !child ? state.querySelector('.saveSingleSelect[data]')?.getAttribute('data') ?? '' : '';
-    const labelElement = state.querySelector(choiceLabel);
-    const label = child ? element.getAttribute('data') ?? '' : /^[A-Z]$/.test(letter) ? letter : /^\s*([A-Z])(?:[.．、:：)）]|\s|$)/.exec(labelElement?.textContent ?? bodyText)?.[1] ?? String.fromCharCode(65 + index);
+    const label = child ? element.getAttribute('data') ?? '' : choiceLetter(state, bodyText, index);
     if (!text && state.querySelector('.ri')) text = '正确';
     if (!text && state.querySelector('.wr')) text = '错误';
     return [{ option: { id: `option-${index + 1}`, label, text }, element, input, state }];
@@ -252,7 +205,7 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     || typeNodes[0]?.id.replace(/^answertype/, '') || root.id;
   const program = kind === 'program' ? programControl(win, root, sourceId) : undefined;
   const choiceNodes = chapter ? Array.from(root.querySelectorAll<HTMLElement>('ul li .after,ul li label:not(.before)'))
-    : Array.from(root.querySelectorAll<HTMLElement>('.answerBg .answer_p'));
+    : examChoiceBodies(root);
   const isChoice = ['single', 'multiple', 'judgement'].includes(kind);
   const remainingImages = isChoice && !chapter ? examChoiceImages(root, choiceNodes) : undefined;
   let choices = isChoice || unknownType ? makeChoices(choiceNodes, root, images, false, reads, remainingImages) : [];
@@ -333,7 +286,9 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     snapshot.fields.forEach(field => field.options?.forEach(shorten));
     snapshot.children.forEach(child => { child.stem = child.stem.slice(0, 16000); child.options.forEach(shorten); });
   }
-  return { root, snapshot, sourceId, choices, texts, matches, children, ...(program ? { program } : {}) };
+  // Several unrelated text question types use 'completion'. Only type 2 is a blank.
+  const isBlank = !chapter && kind === 'completion' && codes[0] === '2';
+  return { root, snapshot, sourceId, choices, texts, matches, children, isBlank, ...(program ? { program } : {}) };
 }
 
 export function pageComplete(doc: Document): boolean {

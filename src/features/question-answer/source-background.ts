@@ -7,20 +7,43 @@ import { ANSWER_PREFERENCES_KEY, type AnswerSourceMode, type AnswerSourcesStatus
 
 const isSource = (value: unknown): value is AnswerSourceMode => value === 'ai' || value === 'bank' || value === 'prefer-bank';
 
-async function readSourceSelection(): Promise<AnswerSourceMode | null> {
+interface AnswerPreferences { source: AnswerSourceMode | null; autoSaveBlanks: boolean }
+
+function parsePreferences(raw: unknown): AnswerPreferences {
+  const value = raw as { version?: unknown; source?: unknown; autoSaveBlanks?: unknown } | undefined;
+  return {
+    source: value?.version === 1 && isSource(value.source) ? value.source : null,
+    autoSaveBlanks: value?.version === 1 && value.autoSaveBlanks === true,
+  };
+}
+
+export async function readAnswerPreferences(): Promise<AnswerPreferences> {
   await privateStorageReady;
   const record = await chrome.storage.local.get(ANSWER_PREFERENCES_KEY);
-  const value: unknown = record[ANSWER_PREFERENCES_KEY];
-  if (!value || typeof value !== 'object') return null;
-  const preference = value as { version?: unknown; source?: unknown };
-  return preference.version === 1 && isSource(preference.source) ? preference.source : null;
+  return parsePreferences(record[ANSWER_PREFERENCES_KEY]);
+}
+
+export function answerSourceChanged(change?: chrome.storage.StorageChange): boolean {
+  return Boolean(change && parsePreferences(change.oldValue).source !== parsePreferences(change.newValue).source);
+}
+
+// Serialize read-modify-write across tabs so changing one preference preserves the other.
+let pendingUpdate = Promise.resolve();
+function updatePreferences(patch: Partial<AnswerPreferences>): Promise<void> {
+  const update = pendingUpdate.then(async () => {
+    const current = await readAnswerPreferences();
+    await chrome.storage.local.set({ [ANSWER_PREFERENCES_KEY]: { version: 1, ...current, ...patch } });
+  });
+  pendingUpdate = update.catch(() => {});
+  return update;
 }
 
 /** Only the user's selected mode and public booleans leave the background; no provider is contacted. */
 export async function readAnswerSourcesStatus(): Promise<AnswerSourcesStatus> {
-  const [bank, ai, settings, selection] = await Promise.all([readQuestionBankStatus(), readApiStatus(), readStoredSettings(), readSourceSelection()]);
+  const [bank, ai, settings, preferences] = await Promise.all([readQuestionBankStatus(), readApiStatus(), readStoredSettings(), readAnswerPreferences()]);
   return {
-    selection,
+    selection: preferences.source,
+    autoSaveBlanks: preferences.autoSaveBlanks,
     bank: { configured: bank.configured, authorized: bank.authorized },
     ai: {
       configured: ai.configured,
@@ -39,15 +62,22 @@ export const answerSourceRoutes: BackgroundRoutes = {
   } },
   'toolbox:question-answer:select-source': { access: 'top-page', platforms: ['chaoxing', 'zjooc'], handle: async message => {
     if (!isSource(message.source)) throw new Error('请选择有效的答题来源。');
-    await privateStorageReady;
-    await chrome.storage.local.set({ [ANSWER_PREFERENCES_KEY]: { version: 1, source: message.source } });
+    await updatePreferences({ source: message.source });
+  } },
+  'toolbox:question-answer:auto-save-blanks': { access: 'top-page', platforms: ['chaoxing'], handle: async message => {
+    if (typeof message.enabled !== 'boolean') throw new Error('填空题自动保存设置无效。');
+    await updatePreferences({ autoSaveBlanks: message.enabled });
   } },
 };
 
 export function subscribeStoredAnswerSource(): void {
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes[ANSWER_PREFERENCES_KEY]) {
+    const change = changes[ANSWER_PREFERENCES_KEY];
+    if (area !== 'local' || !change) return;
+    if (answerSourceChanged(change)) {
       void broadcastPublic({ type: 'toolbox:question-answer:source-changed' }, ['chaoxing', 'zjooc']);
+    } else if (parsePreferences(change.oldValue).autoSaveBlanks !== parsePreferences(change.newValue).autoSaveBlanks) {
+      void broadcastPublic({ type: 'toolbox:question-answer:auto-save-blanks-changed' }, ['chaoxing']);
     }
   });
 }

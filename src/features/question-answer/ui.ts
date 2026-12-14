@@ -1,7 +1,7 @@
 import type { SettingsSection } from '../../platform/settings-navigation';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import type { WorkspaceView } from '../workspace-registry';
-import type { AnswerRow, AnswerSource, ApplicableAnswer, QuestionAnswerController, QuestionAnswerState, QuestionKind, QuestionPageSnapshot, QuestionSnapshot } from './types';
+import type { AnswerRow, AnswerSource, ApplicableAnswer, BlankSaveResult, QuestionAnswerController, QuestionAnswerState, QuestionKind, QuestionPageSnapshot, QuestionSnapshot } from './types';
 import { answerSourceNotice } from './source-status';
 import { formatQuestionSnapshot, formatQuestionSnapshots } from '../question-extract/snapshot';
 import { canPreviewQuestions } from './permissions';
@@ -36,8 +36,16 @@ const sourceLabels: Record<AnswerSource, string> = { bank: '言溪题库', 'bank
 const kindLabels: Record<QuestionKind, string> = {
   single: '单选', multiple: '多选', judgement: '判断', completion: '文本填写', line: '连线 / 匹配', fill: '完形填空', reader: '阅读理解', program: '程序题', unsupported: '未知题型',
 };
+const blankLabels: Record<BlankSaveResult['status'], string> = {
+  manual: '待手动保存', saved: '已保存', unavailable: '未找到可用的保存按钮', unconfirmed: '已点击保存，平台未确认', failed: '保存失败',
+};
 
 function rowPhaseLabel(row: AnswerRow): string {
+  if (row.phase === 'filled' && row.blankSaves?.length) {
+    if (row.blankSaves.every(result => result.status === 'saved')) return '已保存 ' + row.blankSaves.length + ' 空';
+    if (row.blankSaves.every(result => result.status === 'manual')) return '待手动保存';
+    return '需核对保存';
+  }
   return row.phase === 'unsupported' && /字体|字形|加密文字|加密文本|加密字符|字符映射|字符索引|font-cxsecret/i.test(`${row.message} ${row.target.question.reason ?? ''}`)
     ? '文字待识别' : rowLabels[row.phase];
 }
@@ -61,7 +69,7 @@ function button(text: string, action: string, primary = false): HTMLButtonElemen
   return element;
 }
 
-function formatCurrentAnswer(question: QuestionSnapshot, answer?: ApplicableAnswer): string {
+function formatCurrentAnswer(question: QuestionSnapshot, answer?: ApplicableAnswer, blankSaves?: BlankSaveResult[]): string {
   if (!answer) return '尚未读取当前答案';
   if (answer.code !== undefined) return answer.code || '未填写';
   const optionText = (ids: string[], options = question.options) => ids.map(id => {
@@ -69,7 +77,10 @@ function formatCurrentAnswer(question: QuestionSnapshot, answer?: ApplicableAnsw
     return option ? `${option.label} · ${option.text}` : id;
   }).join('\n');
   if (answer.choices?.length) return optionText(answer.choices);
-  if (answer.texts?.some(Boolean)) return answer.texts.map((value, index) => `第 ${index + 1} 空：${value || '未填写'}`).join('\n');
+  if (answer.texts?.some(Boolean)) return answer.texts.map((value, index) => {
+    const result = blankSaves?.find(item => item.field === index + 1);
+    return `第 ${index + 1} 空：${value || '未填写'}${result ? ' · ' + blankLabels[result.status] : ''}`;
+  }).join('\n');
   if (answer.matches?.some(Boolean)) return answer.matches.map((value, index) => `第 ${index + 1} 项：${optionText([value], question.fields[index]?.options) || '未选择'}`).join('\n');
   if (answer.children?.some(value => value.choices.length)) return answer.children.map((value, index) => `子题 ${index + 1}：${optionText(value.choices, question.children.find(child => child.id === value.id)?.options) || '未选择'}`).join('\n');
   return '未填写';
@@ -101,6 +112,15 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   }
   sourceLabel.append(source);
   const settingsButtons = createElement('div', 'answer-settings-actions');
+  const blankSetting = createElement('label', 'setting-row');
+  const blankDescription = createElement('div');
+  const blankToggle = createElement('input', 'switch');
+  blankToggle.type = 'checkbox';
+  blankToggle.setAttribute('role', 'switch');
+  blankToggle.setAttribute('aria-label', '自动保存填空题');
+  blankDescription.append(createElement('div', 'setting-title', '自动保存填空题'),
+    createElement('p', 'description', '仅保存工具箱本次填入的空，需页面提供逐空保存按钮。不会交卷。'));
+  blankSetting.append(blankDescription, blankToggle);
   const bankSettings = button('言溪设置', 'bank-settings');
   const aiSettings = button('AI 设置', 'ai-settings');
   settingsButtons.append(bankSettings, aiSettings);
@@ -148,6 +168,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   copyFallback.setAttribute('aria-label', '待复制的题目 Markdown');
   copyFallback.hidden = true;
   configurationContent.append(controls, sourceStatus);
+  if (!zjoocTest && !dependencies.embedded) configurationContent.append(blankSetting);
   if (!zjoocTest) configurationContent.append(boundary);
   configuration.append(configurationSummary, configurationContent);
   const exchange = createAnswerExchangeView({ controller: dependencies.answer });
@@ -362,7 +383,8 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       if (nextNumber !== number) grid.insertBefore(number, nextNumber);
       previousNumber = number;
       number.textContent = row.target.question.number;
-      number.dataset.phase = row.phase;
+      const checkSave = row.phase === 'filled' && row.blankSaves?.some(result => result.status !== 'saved');
+      number.dataset.phase = checkSave ? 'needs-review' : row.phase;
       const rowLabel = rowPhaseLabel(row);
       const reviewLabel = row.review?.status === 'suspect' ? 'AI 疑似错误'
         : row.review?.status === 'uncertain' ? 'AI 需人工确认' : '';
@@ -381,10 +403,10 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       if (confirmingId === row.id && (confirmingRevision !== currentRevision || !canAnswer())) clearConfirmation();
       view.title.textContent = `第 ${row.target.question.number} 题 · ${kindLabels[row.target.question.kind]}`;
       view.phase.textContent = rowLabel;
-      view.phase.dataset.phase = row.phase;
+      view.phase.dataset.phase = number.dataset.phase;
       view.stem.textContent = row.target.question.stem;
       renderQuestionContent(view, row.target.question);
-      view.current.textContent = formatCurrentAnswer(row.target.question, row.currentAnswer);
+      view.current.textContent = formatCurrentAnswer(row.target.question, row.currentAnswer, row.blankSaves);
       const currentLabel = view.currentBlock.querySelector('.answer-answer-label');
       if (currentLabel) currentLabel.textContent = row.target.question.kind === 'program' ? '当前页面代码' : '当前页面答案';
       const suggestionLabel = view.reviewSuggestionBlock.querySelector('.answer-answer-label');
@@ -414,8 +436,10 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       const recognition = row.target.question.textRecognition;
       const recognitionNotice = recognition ? recognition.status === 'pending' ? '文字仍在识别，请稍候重新读取。'
         : `含 ${recognition.unresolvedCount} 字未识别，AI 仅参考现有内容作答，请核对结果。` : '';
-      view.message.textContent = [recognitionNotice, row.message].filter(Boolean).join(' ');
-      view.message.hidden = !recognitionNotice && (!row.message || /^(?:等待处理|尚未填写。|正在获取答案…|已填写并核对。|保留页面已有答案。|保留已有答案。)$/.test(row.message));
+      const saveNotice = checkSave ? '请核对平台记录。如需手动保存，请先点对应的输入框，再点下方的“保存”。' : '';
+      const routine = /^(?:等待处理|尚未填写。|正在获取答案…|已填写并核对。|保留页面已有答案。|保留已有答案。)$/.test(row.message);
+      view.message.textContent = [recognitionNotice, routine ? '' : row.message, saveNotice].filter(Boolean).join(' ');
+      view.message.hidden = !view.message.textContent;
       view.source.textContent = row.source ? `来源：${sourceLabels[row.source]}` : '';
       view.source.hidden = !row.source;
       view.tags.textContent = row.tags?.map(tag => tag.text).join(' · ') ?? '';
@@ -456,12 +480,16 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     phase.dataset.phase = state.reviewing ? 'running' : state.phase;
     if (source.value !== (state.source ?? '')) source.value = state.source ?? '';
     source.disabled = !enabled || saving || state.running || Boolean(state.sourceSaving);
+    if (!state.sourceSaving && state.sources) blankToggle.checked = state.sources.autoSaveBlanks === true;
+    blankToggle.disabled = source.disabled || !state.sources || Boolean(state.sourcesError);
     const notice = answerSourceNotice(state);
     const sourcesReady = Boolean(notice.first);
     configuration.hidden = !enabled;
-    if (!sourcesReady) configuration.open = true;
-    else if (!sourcesWereReady) configuration.open = false;
-    sourcesWereReady = sourcesReady;
+    if (!state.sourceSaving) {
+      if (!sourcesReady) configuration.open = true;
+      else if (!sourcesWereReady) configuration.open = false;
+      sourcesWereReady = sourcesReady;
+    }
     const modeLabel = state.source === 'ai' ? '仅 AI' : state.source === 'bank' ? '仅言溪' : state.source === 'prefer-bank' ? '言溪优先' : '请选择来源';
     configurationSummary.textContent = `答题设置 · ${modeLabel}`;
     sourceStatus.textContent = notice.message;
@@ -561,6 +589,10 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     clearConfirmation(); localError = ''; dependencies.answer.start();
   }, { signal });
   stop.addEventListener('click', () => { clearConfirmation(); dependencies.answer.stop(); }, { signal });
+  blankToggle.addEventListener('change', () => {
+    if (blankToggle.disabled || !canAct()) return;
+    dependencies.answer.setAutoSaveBlanks(blankToggle.checked);
+  }, { signal });
   source.addEventListener('change', () => {
     if (!canAct()) return;
     clearConfirmation();

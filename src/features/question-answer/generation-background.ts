@@ -13,7 +13,7 @@ import { PACING_SETTINGS_KEY } from '../answer-pacing/types';
 import { isStudyQuizQuestion } from '../chapter-study/protocol';
 import { isPreparedQuestion } from './protocol';
 import { generateQuestionReview, isQuestionReviewRequest, QuestionReviewError } from './review';
-import { readAnswerSourcesStatus } from './source-background';
+import { answerSourceChanged, readAnswerSourcesStatus } from './source-background';
 import { planAnswerSource } from './source-status';
 import { ANSWER_GENERATION_PORT, ANSWER_PREFERENCES_KEY, type AnswerGenerationMode, type AnswerResult, type AnswerSourceMode, type PreparedQuestion } from './types';
 
@@ -153,7 +153,7 @@ export function installQuestionGenerationBroker(): void {
     const aiChanged = Boolean(changes[API_SETTINGS_KEY] || changes[PACING_SETTINGS_KEY])
       || before.enabled !== after.enabled
       || (['chapter-study', 'question-answer', 'ai-answer'] as const).some(id => before.features[id] !== after.features[id]);
-    const sourcesChanged = Boolean(settings || changes[QUESTION_BANK_SETTINGS_KEY] || changes[ANSWER_PREFERENCES_KEY]);
+    const sourcesChanged = Boolean(settings || changes[QUESTION_BANK_SETTINGS_KEY] || answerSourceChanged(changes[ANSWER_PREFERENCES_KEY]));
     for (const request of activeTabs.values()) {
       if (aiChanged || (!request.videoQuiz && sourcesChanged)) request.abort.abort();
     }

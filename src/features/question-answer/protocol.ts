@@ -101,12 +101,26 @@ export function isAnswerPageCommand(value: unknown): value is AnswerPageCommand 
   if (!text(value.key) || !text(value.fingerprint)) return false;
   if (value.force !== undefined && typeof value.force !== 'boolean') return false;
   if (value.action === 'read' || value.action === 'images') return true;
-  return value.action === 'write' && text(value.expectedVersion, 200000) && typeof value.replace === 'boolean' && isApplicableAnswer(value.answer);
+  return value.action === 'write' && text(value.expectedVersion, 200000) && typeof value.replace === 'boolean' && isApplicableAnswer(value.answer)
+    && (value.autoSaveBlanks === undefined || (typeof value.autoSaveBlanks === 'boolean' && (!value.autoSaveBlanks || Boolean(value.answer.texts?.length))));
+}
+
+function validBlankSaves(value: unknown, control: unknown): boolean {
+  if (!object(control) || !isApplicableAnswer(control.answer) || !control.answer.texts) return false;
+  const count = control.answer.texts.length;
+  const seen = new Set<number>();
+  return list(value, item => {
+    if (!object(item) || typeof item.field !== 'number' || !Number.isInteger(item.field)
+        || item.field < 1 || item.field > count || seen.has(item.field)) return false;
+    seen.add(item.field);
+    return typeof item.status === 'string' && ['manual', 'saved', 'unavailable', 'unconfirmed', 'failed'].includes(item.status);
+  });
 }
 
 export function isAnswerPageResult(value: unknown): value is AnswerPageResult {
   return object(value) && typeof value.ok === 'boolean' && (value.error === undefined || text(value.error, 2000))
     && (value.warning === undefined || text(value.warning, 1000))
+    && (value.blankSaves === undefined || (value.ok && validBlankSaves(value.blankSaves, value.control)))
     && (value.snapshot === undefined || isQuestionPageSnapshot(value.snapshot))
     && (value.prepared === undefined || isPreparedQuestion(value.prepared))
     && (value.outcome === undefined || value.outcome === 'saved' || value.outcome === 'submitted')

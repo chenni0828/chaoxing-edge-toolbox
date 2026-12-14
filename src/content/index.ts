@@ -25,7 +25,7 @@ import { createZjoocStudyClient } from '../features/zjooc-study/client';
 import type { ZjoocStudyController } from '../features/zjooc-study/types';
 import {
   createQuestionAnswerClient, generateQuestionAnswer, getAnswerSourcesStatus, reviewQuestionAnswers,
-  saveAnswerSource, subscribeAnswerSource,
+  saveAnswerSource, setBlankAutoSave, subscribeAnswerSource,
 } from '../features/question-answer/client';
 import { createQuestionAnswerController, type ChapterAnswerController } from '../features/question-answer/controller';
 import { canPreviewQuestions } from '../features/question-answer/permissions';
@@ -101,6 +101,7 @@ function install(): void {
         canPreview: () => platform.id === 'zjooc' ? answerEnabled() : loaded && canPreviewQuestions(settings),
         getSources: getAnswerSourcesStatus,
         saveSource: saveAnswerSource,
+        setBlankAutoSave,
         generate: generateQuestionAnswer,
         review: reviewQuestionAnswers,
         waitBeforeFill,
@@ -158,7 +159,7 @@ function install(): void {
       const aiSettingsChanged = () => { ai?.settingsChanged(); study?.answerSettingsChanged(); answerSettingsChanged(); };
       subscribeApiStatus(aiSettingsChanged);
       subscribeQuestionBankStatus(answerSettingsChanged);
-      subscribeAnswerSource(answerSettingsChanged);
+      subscribeAnswerSource(answerSettingsChanged, () => questionAnswer?.refreshSources());
       subscribeAnswerPacing(aiSettingsChanged);
     }
     subscribeUiPreferences((preferences) => floatingPanel?.updatePreferences?.(preferences));

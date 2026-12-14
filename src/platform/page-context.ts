@@ -60,7 +60,7 @@ export function isHomeworkUrl(value: string): boolean {
 
 export function isExamUrl(value: string): boolean {
   if (!isPlatformUrl(value, 'chaoxing')) return false;
-  try { return /^\/(?:mooc-ans\/)?(?:mooc2\/)?exam(?:\/|$)/i.test(new URL(value).pathname); }
+  try { return /^\/(?:(?:mooc|exam)-ans\/)?(?:mooc2\/)?exam(?:\/|$)/i.test(new URL(value).pathname); }
   catch { return false; }
 }
 

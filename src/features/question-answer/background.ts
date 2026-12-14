@@ -2,6 +2,7 @@ import { isSupportedContent } from '../../core/background-context';
 import { readStoredSettings } from '../toolbox-settings/background';
 import { isAnswerPageCommand, isAnswerPageResult, isFinishStartedAt } from './protocol';
 import { canUseQuestionAnswerOperation } from './permissions';
+import { readAnswerPreferences } from './source-background';
 import { ANSWER_FRAME_PORT, type AnswerPageCommand, type AnswerPageResult, type QuestionPageSnapshot } from './types';
 
 interface Pending {
@@ -42,7 +43,9 @@ export function installQuestionAnswerBroker(): void {
     const id = crypto.randomUUID();
     const sentAt = Date.now();
     const timeout = command.action === 'finish-feedback' ? (command.phase === 'read' ? 7000 : 2000)
-      : command.action === 'finish' ? 45000 : command.action === 'images' ? 35000 : command.action === 'inspect' ? 20000 : 8000;
+      : command.action === 'finish' ? 45000
+      : command.action === 'images' || (command.action === 'write' && command.autoSaveBlanks) ? 35000
+      : command.action === 'inspect' ? 20000 : 8000;
     const timer = setTimeout(() => {
       peer.pending.delete(id);
       idle(peer);
@@ -133,6 +136,11 @@ export function installQuestionAnswerBroker(): void {
         checkOwner();
         const target = peers.get(message.frameId as number);
         if (!target || target.documentId !== message.documentId) throw new Error('题目框架已更换，请重新扫描。');
+        if (command.action === 'write' && command.autoSaveBlanks) {
+          if ((target.snapshot?.scene !== 'homework' && target.snapshot?.scene !== 'exam') || !(await readAnswerPreferences()).autoSaveBlanks) {
+            throw new Error('填空题自动保存设置或页面已变化，请重新读取题目。');
+          }
+        }
         const checkTarget = () => {
           if (peers.get(target.frameId) !== target) throw new Error('题目框架已更换，请重新扫描。');
           if (command.action === 'inspect' || command.action === 'cancel') return;

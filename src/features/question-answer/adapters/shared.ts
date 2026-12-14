@@ -3,6 +3,7 @@ import { normalizeProgramCode } from '../normalize';
 
 export interface AnswerEditor {
   isReady?: boolean | number; iframe?: HTMLIFrameElement; body?: HTMLElement; container?: HTMLElement;
+  focus?(): void;
   getContent(): string; setContent(html: string, append?: boolean): void; fireEvent(event: string): void; sync?(): void;
 }
 export interface ChoiceControl { option: QuestionOption; element: HTMLElement; input?: HTMLInputElement; state: Element }
@@ -18,6 +19,7 @@ export interface ProgramControl {
 }
 export interface QuestionEntry {
   root: HTMLElement; snapshot: QuestionSnapshot; sourceId: string; blockedReason?: string; choices: ChoiceControl[];
+  isBlank?: boolean;
   texts: TextControl[]; matches: MatchControl[]; children: ChildControl[]; program?: ProgramControl;
 }
 export interface PageInspection { snapshot: QuestionPageSnapshot; entries: QuestionEntry[] }

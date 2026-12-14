@@ -1,4 +1,6 @@
 import { extractThinkLadderQuestions, isThinkLadderUrl } from '../ai-answer/adapters/think-ladder';
+import { choiceLetter, choiceState, examChoiceBodies, examChoiceImages, examChoiceParts } from '../question-answer/adapters/chaoxing-choices';
+import { visible } from '../question-answer/adapters/shared';
 import { fontStatus, readQuestionText } from '../question-font';
 
 /** Read-only adapters for known Chaoxing question markup. Never inspect answer values. */
@@ -235,6 +237,27 @@ function allIncludingRoot(root: Document | Element, selector: string): Element[]
   return elements;
 }
 
+/** Render only the identified option body and its own illustrations, never the enclosing answer area. */
+function renderExamOptions(root: Element, bodies: HTMLElement[], context: Context): string[] {
+  const images = examChoiceImages(root, bodies);
+  const options: string[] = [];
+  for (const body of bodies) {
+    if (!visible(body)) continue;
+    const state = choiceState(body, root);
+    const parts = examChoiceParts(body, root, images);
+    for (const image of body.querySelectorAll('img')) {
+      if (!images.has(image)) context.omitted.add(image);
+    }
+    const label = choiceLetter(state, body.textContent ?? '', options.length);
+    const text = parts.map(part => part === body
+      ? normalize(children(body, context)).replace(/^[A-Z][.．、:：)）]\s*/, '')
+      : render(part, context)).filter(Boolean).join(' ');
+    const fallback = state.querySelector('.ri') ? '正确' : state.querySelector('.wr') ? '错误' : '';
+    options.push(`${label}. ${text || fallback}`);
+  }
+  return options;
+}
+
 /** Extract known question stems and choice labels only; unknown pages return []. */
 export function extractQuestions(root: Document | Element, baseUrl?: string): ExtractedQuestion[] {
   if (root.nodeType === 9 && isThinkLadderUrl((root as Document).location?.href ?? '')) {
@@ -281,12 +304,11 @@ export function extractQuestions(root: Document | Element, baseUrl?: string): Ex
     const candidates = Array.from(container.querySelectorAll(`${OPTIONS},${SUPPLEMENTS}`));
     // Observed chapter controls can omit Zy_ulTop, while homework uses answer_p rows.
     if (container.matches('.TiMu')) candidates.push(...Array.from(container.querySelectorAll('ul')).filter(list => list.querySelector('li .after')));
-    if (container.matches('.questionLi')) candidates.push(...Array.from(container.querySelectorAll('.answerBg .answer_p')).map(option => {
-      const row = option.closest('li,.answerBg');
-      return row && row !== container && container.contains(row) ? row : option;
-    }));
+    const bodies = container.matches('.questionLi') ? examChoiceBodies(container) : [];
+    if (bodies.length) markdown += '\n\n' + renderExamOptions(container, bodies, context).join('\n\n');
     const optionBlocks = [...new Set(candidates)]
       .filter((option) => !stem.contains(option) && !hasExcludedAncestor(option, container))
+      .filter(option => !bodies.some(body => option.contains(body) || body.contains(option)))
       .filter((option) => option.closest(CONTAINERS) === container)
       .filter((option, _, options) => !options.some((other) => other !== option && other.contains(option)));
     let childNumber = 0;

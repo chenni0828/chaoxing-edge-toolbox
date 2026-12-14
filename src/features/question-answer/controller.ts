@@ -18,6 +18,7 @@ interface Dependencies {
   canPreview?(): boolean;
   getSources(): Promise<AnswerSourcesStatus>;
   saveSource(source: AnswerSourceMode): Promise<void>;
+  setBlankAutoSave(enabled: boolean): Promise<void>;
   generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void, mode?: AnswerGenerationMode): Promise<AnswerResult>;
   review?(request: QuestionReviewRequest, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<QuestionReviewResult>;
   waitBeforeFill?: PacingWait;
@@ -94,7 +95,8 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         rows.push({ id, target, phase: retained?.phase ?? (question.supported ? 'pending' : 'unsupported'),
           message: retained?.message ?? (question.supported ? '等待处理' : question.reason || '当前题型暂不支持。'),
           text: retained?.text ?? '', source: retained?.source, tags: retained?.tags,
-          currentAnswer: retained?.currentAnswer, readOnly: snapshot.complete || !question.supported,
+          currentAnswer: retained?.currentAnswer, blankSaves: snapshot.complete ? undefined : retained?.blankSaves,
+          readOnly: snapshot.complete || !question.supported,
           review: snapshot.complete ? undefined : retained?.review });
         return id;
       });
@@ -118,6 +120,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     const answerChanged = retained?.currentAnswer !== undefined && !sameApplicableAnswer(retained.currentAnswer, control.answer);
     if (answerChanged && state.completion === 'saved') emit({ completion: 'unconfirmed' });
     updateRow(row.id, { currentAnswer: control.answer, readOnly,
+      blankSaves: answerChanged || readOnly ? undefined : retained?.blankSaves,
       review: answerChanged || !control.ready || completed ? undefined : retained?.review,
       ...(!preservePhase ? { phase: control.hasContent ? (stillFilled ? 'filled' : control.complete ? 'existing' : 'needs-review')
         : !row.target.question.supported ? 'unsupported' : 'pending',
@@ -134,7 +137,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         updateControl(row, result.control);
       } catch (error) {
         if (!valid()) return;
-        updateRow(row.id, { readOnly: true, currentAnswer: undefined, message: error instanceof Error ? error.message : '无法读取页面答案，请刷新阅览。' });
+        updateRow(row.id, { readOnly: true, currentAnswer: undefined, blankSaves: undefined, message: error instanceof Error ? error.message : '无法读取页面答案，请刷新阅览。' });
       }
     }
   }
@@ -325,14 +328,17 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       // Stop polling before our own mutation; the page adapter performs the final compare-and-write.
       watching = false;
       clearInterval(watch);
+      const autoSaveBlanks = question.kind === 'completion' && current.sources?.autoSaveBlanks === true
+        && state.papers?.some(paper => (paper.scene === 'exam' || paper.scene === 'homework') && paper.rowIds.includes(row.id));
       const written = await page(current, target, {
         action: 'write', ...identity(target), expectedVersion: before.version, answer: fillMissing ? keepExistingFields(before.answer, result.answer) : result.answer,
+        ...(autoSaveBlanks ? { autoSaveBlanks: true } : {}),
         replace: Boolean(current.replace || fillMissing), ...(tryForce && question.forceWritable ? { force: true } : {}),
       });
       if (!written.control?.complete) throw new Error('填写后的状态未通过核对，请检查本题。');
       current.checkedVersions?.set(row.id, written.control.version);
       updateRow(row.id, {
-        phase: 'filled', currentAnswer: written.control.answer, readOnly: false,
+        phase: 'filled', currentAnswer: written.control.answer, readOnly: false, blankSaves: written.blankSaves,
         ...(!sameApplicableAnswer(before.answer, written.control.answer) ? { review: undefined } : {}),
         message: written.warning ? `已填写并核对。${written.warning}` : result.message ? `已填写并核对。${result.message}` : '已填写并核对。',
       });
@@ -343,7 +349,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
 
   async function executeReview(current: Run): Promise<void> {
     if (run) throw new Error('当前已有答题任务，请先暂停。');
-    if (state.sourceSaving) throw new Error('正在保存答题来源，请稍后继续。');
+    if (state.sourceSaving) throw new Error('正在保存答题设置，请稍后继续。');
     if (!deps.isEnabled()) throw new Error('请先开启批量答题功能。');
     const review = deps.review;
     if (!review) throw new Error('当前版本尚未接入整卷复检服务。');
@@ -565,7 +571,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
 
   async function execute(current: Run): Promise<ChapterTestOutcome | undefined> {
     if (run) throw new Error('当前已有答题任务，请先暂停。');
-    if (state.sourceSaving) throw new Error('正在保存答题来源，请稍后继续。');
+    if (state.sourceSaving) throw new Error('正在保存答题设置，请稍后继续。');
     if (!deps.isEnabled()) throw new Error('请先开启批量答题功能。');
     ++previewRevision;
     previewRequested = false;
@@ -587,6 +593,9 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       const previous = new Map(state.rows.map(row => [row.id, row]));
       const allRows = publishScope(scope);
       if (current.imported) {
+        // An import uses the same local fill preferences but needs no configured provider.
+        current.sources = await deps.getSources().catch(() => undefined);
+        check(current);
         for (const [id, entry] of current.imported) {
           const live = allRows.find(row => row.id === id);
           if (!live || live.readOnly || live.target.question.fingerprint !== entry.target.question.fingerprint) {
@@ -636,8 +645,15 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       }
       check(current);
       if (!current.chapter) {
-        emit({ phase: 'complete', message: scope.some(frame => frame.snapshot.scene === 'zjooc-test')
-          ? '本轮填写结束，请核对答案，再在浙学页面手动提交。' : '本轮填写结束，请检查答案后自行保存或提交。' });
+        const blanks = state.rows.filter(row => row.phase === 'filled' && (!current.onlyId || current.onlyId === row.id)
+          && (!current.imported || current.imported.has(row.id))).flatMap(row => row.blankSaves ?? []);
+        const saved = blanks.filter(result => result.status === 'saved').length;
+        const pending = blanks.length - saved;
+        const message = scope.some(frame => frame.snapshot.scene === 'zjooc-test')
+          ? '本轮填写结束，请核对答案，再在浙学页面手动提交。'
+          : blanks.length ? `本轮填入 ${blanks.length} 空，平台已确认保存 ${saved} 空。${pending ? `另有 ${pending} 空请核对并手动保存。` : ''}请检查答案后自行提交。`
+          : '本轮填写结束，请检查答案后自行保存或提交。';
+        emit({ phase: 'complete', message });
         return;
       }
       if (current.policy === 'stay') {
@@ -784,6 +800,13 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       emit({ source, sources: undefined, sourcesError: undefined, sourceSaving: true });
       void deps.saveSource(source).then(() => refreshSources()).catch(() => {
         emit({ source: previous, sources: undefined, sourcesError: '答题来源保存失败，请重新检查后再选择。' });
+      }).finally(() => emit({ sourceSaving: false }));
+    },
+    setAutoSaveBlanks(enabled) {
+      if (run || disposed || state.sourceSaving || !state.sources || !deps.isEnabled()) return;
+      emit({ sourceSaving: true });
+      void deps.setBlankAutoSave(enabled).then(() => refreshSources()).catch(() => {
+        emit({ sourcesError: '填空题自动保存设置未能保存，请重新检查。' });
       }).finally(() => emit({ sourceSaving: false }));
     },
     refreshSources() { if (!run && !disposed && !state.sourceSaving) void refreshSources(); },

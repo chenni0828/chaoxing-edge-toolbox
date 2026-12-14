@@ -46,12 +46,13 @@ export function planAnswerSource(source: AnswerSourceMode | null, status: Answer
 }
 
 export function answerSourceNotice(state: QuestionAnswerState): AnswerSourcePlan {
-  if (state.sourceSaving) return { fallback: false, message: '正在保存答题来源…' };
+  if (state.sourceSaving) return { fallback: false, message: '正在保存答题设置…' };
+  if (state.sourcesError) return { fallback: false, message: state.sourcesError };
   if (state.sources) {
     const programOnly = state.rows.length > 0 && state.rows.every(row => row.target.question.kind === 'program');
     const regular = planAnswerSource(state.source, state.sources, false, programOnly);
     return regular.first || !state.rows.some(row => row.target.question.supported && row.target.question.textRecognition)
       ? regular : planAnswerSource(state.source, state.sources, true, programOnly);
   }
-  return { fallback: false, message: state.sourcesError || '正在检查答题来源配置…' };
+  return { fallback: false, message: '正在检查答题来源配置…' };
 }

@@ -6,6 +6,7 @@ import { readChapterPage } from '../chapter-study/adapters/chapter';
 import { getDocumentPlatform } from '../../shared/sites';
 import { normalizeAnswer } from './normalize';
 import { prepareQuestionImages } from './images';
+import { saveChangedBlanks } from './blank-save';
 import { prepareQuestionFont } from '../question-font';
 import { captureQuestionSnapshotMarkdown } from '../question-extract/snapshot';
 
@@ -62,11 +63,13 @@ async function write(win: Window, command: Extract<AnswerPageCommand, { action: 
   if (current.hasContent && !command.replace) throw new Error('题目已有答案，替换前需要明确授权。');
   const answer = normalizeAnswer(entry.snapshot, command.answer, command.force && inspection.snapshot.scene === 'chapter-test');
   if (!answer) throw new Error('答案无法完整且唯一地匹配当前题目，未执行填写。');
-  function guard(): void {
+  const changedFields: number[] = [];
+  function guard(): QuestionEntry {
     assertActive(signal);
     const { entry: live, inspection: page } = locate(win, command);
     const value = readQuestionControl(win, live, page.snapshot.complete);
     if (live.root !== entry.root || !value.ready || value.version !== current.version) throw new Error('题目或答案在填写期间变化，已停止后续填写。');
+    return live;
   }
   async function mutate(action: () => void, expected: ApplicableAnswer): Promise<void> {
     guard();
@@ -115,6 +118,7 @@ async function write(win: Window, command: Extract<AnswerPageCommand, { action: 
           dispatch(win, field.element);
         }
       }, { texts: next });
+      changedFields.push(index);
     }
   } else if (answer.matches) {
     for (let index = 0; index < entry.matches.length; index += 1) {
@@ -150,6 +154,10 @@ async function write(win: Window, command: Extract<AnswerPageCommand, { action: 
   }
   guard();
   if (!sameAnswer(current.answer, answer) || !current.complete) throw new Error('答案回读不一致，未将该题标记为已填写。');
+  if (entry.isBlank && changedFields.length && (inspection.snapshot.scene === 'exam' || inspection.snapshot.scene === 'homework')) {
+    const blankSaves = await saveChangedBlanks(entry, changedFields, command.autoSaveBlanks === true, signal, guard);
+    return { ok: true, control: current, blankSaves };
+  }
   let warning: string | undefined;
   if (entry.snapshot.kind === 'program') {
     if (!saveProgram(win, entry)) warning = '未找到页面保存入口；请手动点击题目下方的“保存”后核对。';
