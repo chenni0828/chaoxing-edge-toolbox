@@ -19,6 +19,12 @@ interface Dependencies {
   getSources(): Promise<AnswerSourcesStatus>;
   saveSource(source: AnswerSourceMode): Promise<void>;
   setBlankAutoSave(enabled: boolean): Promise<void>;
+  setAutoNextQuestion?(enabled: boolean): Promise<void>;
+  autoNextRun?: {
+    arm(examKey: string, fromIndex: string): Promise<void>;
+    peek(): Promise<{ examKey: string; fromIndex: string } | null>;
+    clear(): Promise<void>;
+  };
   generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void, mode?: AnswerGenerationMode): Promise<AnswerResult>;
   review?(request: QuestionReviewRequest, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<QuestionReviewResult>;
   waitBeforeFill?: PacingWait;
@@ -42,6 +48,7 @@ interface Run {
   imported?: Map<string, ImportedAnswer>;
   importSource?: 'import' | 'local-bank';
   kind?: 'answer' | 'review';
+  preserveAutoNext?: boolean;
 }
 const identity = (target: QuestionTarget) => ({ documentKey: target.documentKey, scopeKey: target.scopeKey, key: target.question.key, fingerprint: target.question.fingerprint });
 const rowId = (target: QuestionTarget) => `${target.frameId}:${target.documentId ?? ''}:${target.documentKey}:${target.scopeKey}:${target.question.key}`;
@@ -71,6 +78,21 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
   let previewRevision = 0;
   let previewTask: Promise<void> | undefined;
   let previewRequested = false;
+  let autoPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewRetries = 0;
+  const clearAutoTimers = () => {
+    if (autoPreviewTimer !== undefined) { clearTimeout(autoPreviewTimer); autoPreviewTimer = undefined; }
+    if (previewRetryTimer !== undefined) { clearTimeout(previewRetryTimer); previewRetryTimer = undefined; }
+  };
+  const scheduleAutoPreview = (delayMs = 300) => {
+    if (disposed || run || !canPreview()) return;
+    if (autoPreviewTimer !== undefined) clearTimeout(autoPreviewTimer);
+    autoPreviewTimer = setTimeout(() => {
+      autoPreviewTimer = undefined;
+      if (!disposed && !run && canPreview()) requestPreview(false);
+    }, delayMs);
+  };
   const listeners = new Set<(state: QuestionAnswerState) => void>();
   const getState = (): QuestionAnswerState => structuredClone(state);
   const emit = (update: Partial<QuestionAnswerState>) => {
@@ -102,7 +124,8 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       });
       return { id: `${frame.frameId}:${frame.documentId ?? ''}:${snapshot.documentKey}:${snapshot.scopeKey}`,
         frameId: frame.frameId, documentId: frame.documentId, documentKey: snapshot.documentKey, scopeKey: snapshot.scopeKey,
-        scene: snapshot.scene, allLoaded: snapshot.allLoaded, complete: snapshot.complete, rowIds };
+        scene: snapshot.scene, allLoaded: snapshot.allLoaded, complete: snapshot.complete, rowIds,
+        ...(snapshot.pagination ? { pagination: snapshot.pagination } : {}) };
     });
     const samePaper = JSON.stringify([state.papers?.map(paper => [paper.id, paper.rowIds]), state.rows.map(row => row.target.question.fingerprint)])
       === JSON.stringify([papers.map(paper => [paper.id, paper.rowIds]), rows.map(row => row.target.question.fingerprint)]);
@@ -149,15 +172,49 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     try {
       const frames = await deps.runtime.scan(signal);
       if (!valid()) return;
-      const rows = publishScope(frames.filter(frame => frame.snapshot.scene !== 'unsupported'));
+      const scope = frames.filter(frame => frame.snapshot.scene !== 'unsupported');
+      const rows = publishScope(scope);
       await readPreviewRows(rows, signal, valid);
-      if (valid()) emit({ message: rows.length ? `已读取当前加载的 ${rows.length} 题，可先阅览再开始答题。` : '未识别到已加载题目，请进入测验或作业后刷新阅览。' });
+      if (!valid()) return;
+      const controlsWaiting = rows.some(row => {
+        const reason = row.target.question.reason ?? '';
+        return reason === '文本答题控件未就绪或结构暂不支持。'
+          || reason === '编程编辑器尚未就绪，请稍候重新读取。'
+          || (row.target.question.textRecognition?.status === 'pending' && reason === '正在准备本页加密文字，请稍候重新读取。');
+      });
+      if ((!rows.length || controlsWaiting) && previewRetries < 3) {
+        previewRetries += 1;
+        emit({ message: controlsWaiting ? '答题控件正在初始化，即将自动重试读取…' : '未识别到已加载题目，即将自动重试读取…' });
+        if (previewRetryTimer !== undefined) clearTimeout(previewRetryTimer);
+        previewRetryTimer = setTimeout(() => {
+          previewRetryTimer = undefined;
+          if (!disposed && !run && canPreview()) requestPreview(true);
+        }, 600);
+        return;
+      }
+      previewRetries = 0;
+      emit({ message: rows.length ? `已读取当前加载的 ${rows.length} 题，可先阅览再开始答题。` : '未识别到已加载题目，请进入测验或作业后刷新阅览。' });
+      if (deps.autoNextRun && scope.length === 1 && scope[0].snapshot.scene === 'exam' && scope[0].snapshot.pagination && rows.length && deps.isEnabled()) {
+        const pagination = scope[0].snapshot.pagination;
+        const pending = await deps.autoNextRun.peek().catch(() => null);
+        if (!valid() || !pending) return;
+        const sources = state.sources ?? await refreshSources();
+        if (!valid()) return;
+        if (pending.examKey === pagination.examKey && pagination.index !== pending.fromIndex && sources?.autoNextQuestion === true && !scope[0].snapshot.complete) {
+          await deps.autoNextRun.clear().catch(() => {});
+          if (!valid()) return;
+          queueMicrotask(() => { if (!disposed && !run && deps.isEnabled()) launch(); });
+          return;
+        }
+        await deps.autoNextRun.clear().catch(() => {});
+      }
     } catch (error) {
       if (valid()) emit({ rows: state.rows.map(row => ({ ...row, readOnly: true })), message: error instanceof Error ? error.message : '题目阅览失败，请刷新。' });
     } finally { if (valid()) emit({ previewing: false }); }
   }
-  function preview(): void {
+  function requestPreview(isRetry: boolean): void {
     if (disposed || run || !canPreview()) return;
+    if (!isRetry) { clearAutoTimers(); previewRetries = 0; }
     ++previewRevision;
     previewRequested = true;
     emit({ previewing: true });
@@ -175,6 +232,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!disposed && !run) emit({ previewing: false });
     });
   }
+  function preview(): void { requestPreview(false); }
   async function refreshSources(): Promise<AnswerSourcesStatus | undefined> {
     if (disposed) return;
     const revision = ++sourcesRevision;
@@ -645,6 +703,45 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       }
       check(current);
       if (!current.chapter) {
+        const singleExamFrame = scope.length === 1 && scope[0].snapshot.scene === 'exam' && scope[0].snapshot.pagination ? scope[0] : undefined;
+        const canAutoNext = Boolean(
+          singleExamFrame && !current.onlyId && !current.imported && !current.forceAi
+          && current.sources?.autoNextQuestion === true && deps.autoNextRun,
+        );
+        if (canAutoNext && singleExamFrame?.snapshot.pagination) {
+          const pagination = singleExamFrame.snapshot.pagination;
+          const allReady = rows.length > 0 && rows.every(row => {
+            const live = state.rows.find(item => item.id === row.id);
+            return live?.phase === 'filled' || live?.phase === 'existing';
+          });
+          if (!allReady) {
+            await deps.autoNextRun?.clear().catch(() => {});
+            emit({ phase: 'complete', message: '本题未完全填好或需要人工核对，已停止自动下一题。' });
+            return;
+          }
+          if (!pagination.hasNext) {
+            await deps.autoNextRun?.clear().catch(() => {});
+            emit({ phase: 'complete', message: '已到达最后一题（未找到“下一题”按钮），已停止自动翻页；请检查答案后手动交卷。' });
+            return;
+          }
+          emit({ message: '本题已完成，即将自动点击“下一题”并继续答题…' });
+          await deps.autoNextRun?.arm(pagination.examKey, pagination.index);
+          try {
+            await abortableDelay(600, current.abort.signal);
+            check(current);
+            const result = await page(current, rows[0].target, {
+              action: 'next-question',
+              documentKey: singleExamFrame.snapshot.documentKey,
+              scopeKey: singleExamFrame.snapshot.scopeKey,
+            });
+            if (result.outcome !== 'navigated') throw new Error('未能触发“下一题”跳转，已停止自动翻页。');
+            emit({ phase: 'complete', message: '已点击“下一题”，正在等待页面跳转并继续答题…' });
+            return;
+          } catch (error) {
+            if (!current.preserveAutoNext) await deps.autoNextRun?.clear().catch(() => {});
+            throw error;
+          }
+        }
         const blanks = state.rows.filter(row => row.phase === 'filled' && (!current.onlyId || current.onlyId === row.id)
           && (!current.imported || current.imported.has(row.id))).flatMap(row => row.blankSaves ?? []);
         const saved = blanks.filter(result => result.status === 'saved').length;
@@ -729,10 +826,14 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       });
     });
   };
-  const stop = () => {
+  const stop = (options?: { preserveAutoNext?: boolean }) => {
     const reviewing = run?.kind === 'review';
+    clearAutoTimers();
+    previewRetries = 0;
     ++previewRevision;
     previewRequested = false;
+    if (!options?.preserveAutoNext) void deps.autoNextRun?.clear().catch(() => {});
+    else if (run) run.preserveAutoNext = true;
     if (run) run.abort.abort();
     deps.runtime.cancel();
     emit({
@@ -743,6 +844,8 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
   };
   const unsubscribeInvalidation = deps.runtime.subscribeInvalidation?.(() => {
     if (disposed) return;
+    clearAutoTimers();
+    previewRetries = 0;
     ++previewRevision;
     previewRequested = false;
     // Mounting a late iframe or question invalidates only the current read-only probe.
@@ -752,11 +855,13 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       // A finish may reload the quiz. Keep its confirmation request alive until it settles.
       if (state.completion !== 'saving' && state.completion !== 'submitting') stop();
     }
+    const autoRefresh = !run && canPreview();
     emit({
       rows: state.rows.map(row => ({ ...row, readOnly: true, review: undefined })),
       previewing: false, previewStale: true, reviewing: false, reviewProgress: undefined, reviewError: undefined,
-      message: '题目页面已更换，请重新读取题目。',
+      message: autoRefresh ? '检测到题目页面更新，正在自动重新读取…' : '题目页面已更换，请重新读取题目。',
     });
+    if (autoRefresh) scheduleAutoPreview(300);
   });
   void refreshSources();
   return {
@@ -807,6 +912,14 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       emit({ sourceSaving: true });
       void deps.setBlankAutoSave(enabled).then(() => refreshSources()).catch(() => {
         emit({ sourcesError: '填空题自动保存设置未能保存，请重新检查。' });
+      }).finally(() => emit({ sourceSaving: false }));
+    },
+    setAutoNextQuestion(enabled) {
+      if (run || disposed || state.sourceSaving || !state.sources || !deps.isEnabled() || !deps.setAutoNextQuestion) return;
+      emit({ sourceSaving: true });
+      if (!enabled) void deps.autoNextRun?.clear().catch(() => {});
+      void deps.setAutoNextQuestion(enabled).then(() => refreshSources()).catch(() => {
+        emit({ sourcesError: '单题模式自动下一题设置未能保存，请重新检查。' });
       }).finally(() => emit({ sourceSaving: false }));
     },
     refreshSources() { if (!run && !disposed && !state.sourceSaving) void refreshSources(); },

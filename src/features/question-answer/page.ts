@@ -1,5 +1,5 @@
 import type { AnswerPageCommand, AnswerPageResult, ApplicableAnswer, QuestionIdentity } from './types';
-import { chapterAction, inspectQuestionPage as inspectChaoxingQuestionPage, pageComplete, readSavedProgramCode } from './adapters/chaoxing';
+import { chapterAction, inspectQuestionPage as inspectChaoxingQuestionPage, pageComplete, readSavedProgramCode, singleQuestionNextAction } from './adapters/chaoxing';
 import { normalizeText, readQuestionControl, visible, type PageInspection, type QuestionEntry } from './adapters/shared';
 import { inspectZjoocQuestionPage } from './adapters/zjooc';
 import { readChapterPage } from '../chapter-study/adapters/chapter';
@@ -154,7 +154,7 @@ async function write(win: Window, command: Extract<AnswerPageCommand, { action: 
   }
   guard();
   if (!sameAnswer(current.answer, answer) || !current.complete) throw new Error('答案回读不一致，未将该题标记为已填写。');
-  if (entry.isBlank && changedFields.length && (inspection.snapshot.scene === 'exam' || inspection.snapshot.scene === 'homework')) {
+  if (entry.isBlank && changedFields.length && (inspection.snapshot.scene === 'exam' || inspection.snapshot.scene === 'homework') && !inspection.snapshot.pagination) {
     const blankSaves = await saveChangedBlanks(entry, changedFields, command.autoSaveBlanks === true, signal, guard);
     return { ok: true, control: current, blankSaves };
   }
@@ -360,6 +360,24 @@ async function finish(win: Window, command: FinishCommand, signal: AbortSignal, 
   return { ok: false, error: finishUnconfirmed, finishUnconfirmed: true };
 }
 
+function nextQuestion(win: Window, command: Extract<AnswerPageCommand, { action: 'next-question' }>): AnswerPageResult {
+  const inspection = inspectQuestionPage(win);
+  const page = inspection.snapshot;
+  if (page.documentKey !== command.documentKey || page.scopeKey !== command.scopeKey || page.scene !== 'exam' || page.complete) {
+    throw new Error('考试页面已变化，未自动跳转下一题。');
+  }
+  if (!page.pagination?.hasNext) throw new Error('当前已是最后一题或未找到“下一题”按钮。');
+  for (const entry of inspection.entries) {
+    for (const field of entry.texts) {
+      field.editor?.sync?.();
+    }
+  }
+  const button = singleQuestionNextAction(win);
+  if (!button) throw new Error('未找到可用的“下一题”按钮，已停止自动翻页。');
+  button.click();
+  return { ok: true, outcome: 'navigated' };
+}
+
 /** Page dispatcher. Secrets and external answer requests never enter this module. */
 export async function handleAnswerPageCommand(win: Window, command: AnswerPageCommand, onFinishStarted?: (startedAt: number) => void): Promise<AnswerPageResult> {
   if (command.action === 'cancel') {
@@ -391,6 +409,7 @@ export async function handleAnswerPageCommand(win: Window, command: AnswerPageCo
     try {
       if (command.action === 'write') return await write(win, command, abort.signal);
       if (command.action === 'finish') return await finish(win, command, abort.signal, onFinishStarted);
+      if (command.action === 'next-question') return nextQuestion(win, command);
       const { entry, inspection } = locate(win, command);
       const before = readQuestionControl(win, entry, inspection.snapshot.complete);
       const force = command.force === true && inspection.snapshot.scene === 'chapter-test';

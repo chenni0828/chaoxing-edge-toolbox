@@ -14,12 +14,17 @@ import {
 export const getAnswerSourcesStatus = (): Promise<AnswerSourcesStatus> => requestExtension('toolbox:question-answer:sources');
 export const saveAnswerSource = (source: AnswerSourceMode): Promise<void> => requestExtension('toolbox:question-answer:select-source', { source });
 export const setBlankAutoSave = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:auto-save-blanks', { enabled });
+export const setAutoNextQuestion = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:auto-next-question', { enabled });
+export const armAutoNextRun = (examKey: string, fromIndex: string): Promise<void> => requestExtension('toolbox:question-answer:auto-next:arm', { examKey, fromIndex });
+export const peekAutoNextRun = (): Promise<{ examKey: string; fromIndex: string } | null> => requestExtension('toolbox:question-answer:auto-next:peek');
+export const clearAutoNextRun = (): Promise<void> => requestExtension('toolbox:question-answer:auto-next:clear');
 
 export function subscribeAnswerSource(listener: () => void, onBlankSettingChanged: () => void): () => void {
   const onMessage = (message: { type?: string }, sender: chrome.runtime.MessageSender) => {
     if (sender.id !== chrome.runtime.id) return;
     if (message?.type === 'toolbox:question-answer:source-changed') listener();
-    else if (message?.type === 'toolbox:question-answer:auto-save-blanks-changed') onBlankSettingChanged();
+    else if (message?.type === 'toolbox:question-answer:auto-save-blanks-changed'
+      || message?.type === 'toolbox:question-answer:auto-next-question-changed') onBlankSettingChanged();
   };
   chrome.runtime.onMessage.addListener(onMessage);
   return () => chrome.runtime.onMessage.removeListener(onMessage);

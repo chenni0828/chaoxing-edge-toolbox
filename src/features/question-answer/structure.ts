@@ -1,5 +1,5 @@
 /** Observe question/frame identity, never answer values or editor content changes. */
-export function observeQuestionStructure(doc: Document, changed: () => void, selector = '.TiMu,.questionLi,form#form1,form#submitForm,iframe'): () => void {
+export function observeQuestionStructure(doc: Document, changed: () => void, selector = '.TiMu,.questionLi,form#form1,form#submitForm,form#submitTest,iframe'): () => void {
   const win = doc.defaultView;
   if (!win) return () => {};
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -22,7 +22,7 @@ export function observeQuestionStructure(doc: Document, changed: () => void, sel
       ? [...record.addedNodes, ...record.removedNodes].some(relevant)
       : record.target.nodeType === 1 && relevant(record.target)
         && ((record.attributeName === 'src' && (record.target as Element).tagName === 'IFRAME')
-          || (record.attributeName === 'action' && (record.target as Element).matches('form#form1,form#submitForm'))))) schedule();
+          || (record.attributeName === 'action' && (record.target as Element).matches('form#form1,form#submitForm,form#submitTest'))))) schedule();
   });
   observer.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'action'] });
   const loaded = (event: Event) => {

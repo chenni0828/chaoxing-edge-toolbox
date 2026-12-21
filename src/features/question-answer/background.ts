@@ -147,6 +147,9 @@ export function installQuestionAnswerBroker(): void {
           if (!target.snapshot || target.snapshot.documentKey !== command.documentKey || target.snapshot.scopeKey !== command.scopeKey) throw new Error('题目已离开当前答题范围。');
           if ('key' in command && !target.snapshot.questions.some(question => question.key === command.key && question.fingerprint === command.fingerprint)) throw new Error('题目内容已变化，请重新扫描。');
           if (command.action === 'finish' && target.snapshot.scene !== 'chapter-test') throw new Error('自动保存或提交只用于章节测验联动。');
+          if (command.action === 'next-question' && (target.snapshot.scene !== 'exam' || !target.snapshot.pagination?.hasNext)) {
+            throw new Error('自动下一题只用于单题模式考试页面。');
+          }
         };
         const requestTarget = async (onStarted?: Pending['onStarted']) => {
           checkOwner();

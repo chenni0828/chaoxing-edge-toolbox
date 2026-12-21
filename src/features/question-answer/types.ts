@@ -7,6 +7,7 @@ export const ANSWER_PREFERENCES_KEY = 'toolbox.question-answer.preferences.v1';
 export interface AnswerSourcesStatus {
   selection: AnswerSourceMode | null;
   autoSaveBlanks?: boolean;
+  autoNextQuestion?: boolean;
   bank: { configured: boolean; authorized: boolean };
   ai: { configured: boolean; authorized: boolean; enabled: boolean; supportsImages?: boolean };
 }
@@ -41,10 +42,12 @@ export interface AnswerControlSnapshot {
   ready: boolean; version: string; hasContent: boolean; complete: boolean; answer: ApplicableAnswer; error?: string;
   hasRichContent?: boolean;
 }
+export interface SingleQuestionPagination { examKey: string; index: string; hasNext: boolean }
 export interface QuestionPageSnapshot {
   documentKey: string; scopeKey: string; scene: 'chapter-test' | 'homework' | 'exam' | 'zjooc-test' | 'unsupported';
   questions: QuestionSnapshot[]; complete: boolean; allLoaded: boolean; canSave: boolean; canSubmit: boolean; reason?: string;
   loadingQuestions?: true;
+  pagination?: SingleQuestionPagination;
 }
 export interface QuestionTarget {
   frameId: number; documentId?: string; documentKey: string; scopeKey: string; question: QuestionSnapshot;
@@ -65,6 +68,7 @@ export type AnswerPageCommand =
   | ({ action: 'read' } & QuestionIdentity)
   | ({ action: 'images'; force?: boolean } & QuestionIdentity)
   | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean; force?: boolean; autoSaveBlanks?: boolean } & QuestionIdentity)
+  | { action: 'next-question'; documentKey: string; scopeKey: string }
   | { action: 'finish'; documentKey: string; scopeKey: string; policy: 'save' | 'submit';
       expected: Array<{ key: string; fingerprint: string; version: string }> }
   | ({ action: 'finish-feedback'; token: string; policy: 'save' | 'submit' } & (
@@ -78,7 +82,7 @@ export interface BlankSaveResult {
 export interface AnswerPageResult {
   ok: boolean; error?: string; warning?: string; snapshot?: QuestionPageSnapshot; control?: AnswerControlSnapshot;
   blankSaves?: BlankSaveResult[];
-  prepared?: PreparedQuestion; outcome?: 'saved' | 'submitted';
+  prepared?: PreparedQuestion; outcome?: 'saved' | 'submitted' | 'navigated';
   finishUnconfirmed?: true; confirmedAfterReload?: true;
 }
 export type AnswerRowPhase = 'pending' | 'querying' | 'filled' | 'existing' | 'unsupported' | 'error' | 'needs-review';
@@ -96,6 +100,7 @@ export interface AnswerRow {
 export interface AnswerPaper {
   id: string; frameId: number; documentId?: string; documentKey: string; scopeKey: string;
   scene: QuestionPageSnapshot['scene']; allLoaded: boolean; complete: boolean; rowIds: string[];
+  pagination?: SingleQuestionPagination;
 }
 export interface QuestionAnswerState {
   phase: 'idle' | 'scanning' | 'running' | 'paused' | 'complete' | 'error'; running: boolean;
@@ -109,8 +114,9 @@ export interface QuestionAnswerState {
 export interface QuestionAnswerController {
   getState(): QuestionAnswerState;
   subscribe(listener: (state: QuestionAnswerState) => void): () => void;
-  start(): void; stop(): void; retry(id: string, replace?: boolean): void; setSource(source: AnswerSourceMode): void;
+  start(): void; stop(options?: { preserveAutoNext?: boolean }): void; retry(id: string, replace?: boolean): void; setSource(source: AnswerSourceMode): void;
   setAutoSaveBlanks(enabled: boolean): void;
+  setAutoNextQuestion?(enabled: boolean): void;
   refreshSources(): void; settingsChanged(): void; dispose(): void;
   preview?(): void; selectQuestion?(id: string): void; followProgress?(): void;
   reviewAnswers?(): void;

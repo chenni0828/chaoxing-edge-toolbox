@@ -24,8 +24,8 @@ import { createZjoocStudyController } from '../features/zjooc-study/controller';
 import { createZjoocStudyClient } from '../features/zjooc-study/client';
 import type { ZjoocStudyController } from '../features/zjooc-study/types';
 import {
-  createQuestionAnswerClient, generateQuestionAnswer, getAnswerSourcesStatus, reviewQuestionAnswers,
-  saveAnswerSource, setBlankAutoSave, subscribeAnswerSource,
+  armAutoNextRun, clearAutoNextRun, createQuestionAnswerClient, generateQuestionAnswer, getAnswerSourcesStatus,
+  peekAutoNextRun, reviewQuestionAnswers, saveAnswerSource, setAutoNextQuestion, setBlankAutoSave, subscribeAnswerSource,
 } from '../features/question-answer/client';
 import { createQuestionAnswerController, type ChapterAnswerController } from '../features/question-answer/controller';
 import { canPreviewQuestions } from '../features/question-answer/permissions';
@@ -102,10 +102,21 @@ function install(): void {
         getSources: getAnswerSourcesStatus,
         saveSource: saveAnswerSource,
         setBlankAutoSave,
+        setAutoNextQuestion: platform.id === 'chaoxing' ? setAutoNextQuestion : undefined,
+        autoNextRun: platform.id === 'chaoxing' ? { arm: armAutoNextRun, peek: peekAutoNextRun, clear: clearAutoNextRun } : undefined,
         generate: generateQuestionAnswer,
         review: reviewQuestionAnswers,
         waitBeforeFill,
       });
+      if (platform.id === 'chaoxing' && /\/(?:mooc2\/)?(?:exam|work)(?:\/|$)/i.test(window.location.pathname)) {
+        const answer = questionAnswer;
+        void initialSettings.then(() => {
+          if (loaded && canPreviewQuestions(settings)) answer.preview?.();
+        });
+        window.addEventListener('pageshow', (event) => {
+          if (event.persisted && loaded && canPreviewQuestions(settings)) answer.preview?.();
+        });
+      }
     }
     if (platform.id === 'chaoxing' && studyClient && editorClient && questionAnswer) {
       const answer = questionAnswer;
@@ -165,7 +176,7 @@ function install(): void {
     subscribeUiPreferences((preferences) => floatingPanel?.updatePreferences?.(preferences));
   }
 
-  window.addEventListener('pagehide', () => { if (questionAnswer) questionAnswer.stop(); else answerRuntime?.cancel(); });
+  window.addEventListener('pagehide', () => { if (questionAnswer) questionAnswer.stop({ preserveAutoNext: true }); else answerRuntime?.cancel(); });
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return;

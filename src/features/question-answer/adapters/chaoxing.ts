@@ -1,4 +1,4 @@
-import type { QuestionKind, QuestionOption, QuestionPageSnapshot, QuestionSnapshot } from '../types';
+import type { QuestionKind, QuestionOption, QuestionPageSnapshot, QuestionSnapshot, SingleQuestionPagination } from '../types';
 import { readQuestionTextDetails, type QuestionTextRead } from '../../question-font';
 import { normalizeProgramCode } from '../normalize';
 import { choiceInputs, choiceLetter, choiceState, examChoiceBodies, examChoiceImages, examChoiceParts, excludedQuestionContent } from './chaoxing-choices';
@@ -177,7 +177,8 @@ function programControl(win: Window, root: HTMLElement, qid: string): ProgramCon
 function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolean): QuestionEntry {
   const images: string[] = [];
   const reads: TextReads = new Map();
-  const typeNodes = Array.from(root.querySelectorAll<HTMLInputElement>('input[id^=answertype],input[name^=type]'));
+  const typeNodes = Array.from(root.querySelectorAll<HTMLInputElement>('input[id^=answertype],input[name^=type]'))
+    .filter(node => /^answertype\d*$/i.test(node.id) || /^type\d+$/i.test(node.name));
   const codes = [...new Set(typeNodes.map(node => node.value).filter(value => /^\d+$/.test(value)))];
   let kind = codes.length === 1 ? kindFor(Number(codes[0])) : 'unsupported';
   const unknownType = chapter && (kind === 'unsupported' || kind === 'fill' || kind === 'reader');
@@ -201,8 +202,9 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     const columns = root.querySelectorAll('.firstUlList,.secondUlList,.line_wid_half.fl,.line_wid_half.fr');
     stem += Array.from(columns, node => `\n${questionText(node, images, false, reads)}`).join('');
   }
-  const sourceId = root.getAttribute('data-question-id') || root.querySelector<HTMLInputElement>('input[name=questionId]')?.value
-    || typeNodes[0]?.id.replace(/^answertype/, '') || root.id;
+  const sourceId = root.getAttribute('data-question-id') || root.getAttribute('data')
+    || root.querySelector<HTMLInputElement>('input[name=questionId]')?.value
+    || typeNodes[0]?.id.replace(/^answertype/, '') || typeNodes[0]?.name.replace(/^type/, '') || root.id;
   const program = kind === 'program' ? programControl(win, root, sourceId) : undefined;
   const choiceNodes = chapter ? Array.from(root.querySelectorAll<HTMLElement>('ul li .after,ul li label:not(.before)'))
     : examChoiceBodies(root);
@@ -303,6 +305,18 @@ export function chapterAction(win: Window, action: 'save' | 'submit' | 'confirm'
   });
   return targets.length === 1 ? targets[0] : undefined;
 }
+export function singleQuestionNextAction(win: Window): HTMLElement | undefined {
+  if (typeof (win as unknown as Record<string, unknown>).getTheNextQuestion !== 'function') return undefined;
+  const matcher = (element: HTMLElement) => {
+    const code = (element.getAttribute('onclick') ?? '').trim();
+    return /^(?:return\s+)?(?:window\.)?getTheNextQuestion\(\s*1\s*\)\s*;?$/.test(code) && visible(element) && !disabled(element);
+  };
+  const scoped = Array.from(win.document.querySelectorAll<HTMLElement>('.nextDiv [onclick]')).filter(matcher);
+  if (scoped.length === 1) return scoped[0];
+  if (scoped.length > 1) return undefined;
+  const fallback = Array.from(win.document.querySelectorAll<HTMLElement>('[onclick]')).filter(matcher);
+  return fallback.length === 1 ? fallback[0] : undefined;
+}
 
 /** The observed form1 chapter template declares both paper and per-type counts. */
 function chapterFormCensus(doc: Document, entries: QuestionEntry[]): boolean {
@@ -382,8 +396,10 @@ export function inspectQuestionPage(win: Window): PageInspection {
   const scene: QuestionPageSnapshot['scene'] = !allowed || !isPageVisible(win) ? 'unsupported'
     : chapter ? 'chapter-test' : /\/(?:mooc2\/)?exam(?:\/|$)/i.test(url.pathname) ? 'exam'
       : /\/(?:mooc2\/)?work(?:\/|$)/i.test(url.pathname) ? 'homework' : 'unsupported';
-  const identityValues = Array.from(doc.querySelectorAll<HTMLInputElement>('input[name=workAnswerId],input[name=workId],input[name=examId],input[name=paperId],input[name=jobid],#workId,#workAnswerId,#paperId')).map(node => [node.name || node.id, node.value]);
-  const scopeKey = signature(JSON.stringify([url.href, identityValues, doc.querySelector<HTMLFormElement>('form#submitForm,form#form1')?.getAttribute('action') ?? '']));
+  const identityValues = Array.from(doc.querySelectorAll<HTMLInputElement>(
+    'input[name=workAnswerId],input[name=workId],input[name=examId],input[name=paperId],input[name=testPaperId],input[name=testUserRelationId],input[name=jobid],input[name=questionId],input[name=start],#workId,#workAnswerId,#paperId,#testPaperId,#testUserRelationId,#start',
+  )).map(node => [node.name || node.id, node.value]);
+  const scopeKey = signature(JSON.stringify([url.href, identityValues, doc.querySelector<HTMLFormElement>('form#submitForm,form#form1,form#submitTest')?.getAttribute('action') ?? '']));
   const roots = scene === 'unsupported' ? [] : Array.from(doc.querySelectorAll<HTMLElement>(chapter ? '.TiMu' : '.questionLi'))
     .filter(root => visible(root) && !root.closest('[data-cx-toolbox],#cx-toolbox-root') && !root.parentElement?.closest(chapter ? '.TiMu' : '.questionLi'));
   const entries = roots.map((root, index) => entryFor(win, root, index, chapter));
@@ -411,9 +427,26 @@ export function inspectQuestionPage(win: Window): PageInspection {
       const total = /^题量\s*[:：]\s*(\d+)$/.exec(normalizeText(node.textContent ?? ''));
       return total && Number(total[1]) > entries.length;
     }));
+  let pagination: SingleQuestionPagination | undefined;
+  if (scene === 'exam' && paginated) {
+    const examIdentity = Array.from(doc.querySelectorAll<HTMLInputElement>(
+      'input[name=testUserRelationId],input[name=paperId],input[name=testPaperId],input[name=courseId],input[name=classId],#testUserRelationId,#paperId,#testPaperId,#courseId,#classId',
+    )).map(node => [node.name || node.id, node.value.trim()]).filter(([, value]) => Boolean(value));
+    const examKeySource = examIdentity.length ? examIdentity : [[`${url.origin}${url.pathname}`, url.searchParams.get('testPaperId') || url.searchParams.get('examRelationId') || '']];
+    const index = doc.querySelector<HTMLInputElement>('input#start,input[name=start]')?.value.trim()
+      || url.searchParams.get('start')?.trim()
+      || entries[0]?.sourceId
+      || '';
+    pagination = {
+      examKey: `exam:${signature(JSON.stringify(examKeySource))}`,
+      index,
+      hasNext: Boolean(singleQuestionNextAction(win)),
+    };
+  }
   const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && entries.length > 0;
   return { entries, snapshot: { documentKey, scopeKey, scene, questions: entries.map(entry => entry.snapshot), complete, allLoaded,
     ...(loadingQuestions ? { loadingQuestions: true } : {}),
+    ...(pagination ? { pagination } : {}),
     canSave: actionReady && Boolean(chapterAction(win, 'save')), canSubmit: actionReady && allLoaded && Boolean(chapterAction(win, 'submit')),
     ...(scene === 'unsupported' ? { reason: '当前框架不是受支持的章节测验、作业或考试题目页面。' } : !entries.length ? { reason: '题目尚未加载。' } : {}),
   } };

@@ -121,6 +121,15 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   blankDescription.append(createElement('div', 'setting-title', '自动保存填空题'),
     createElement('p', 'description', '仅保存工具箱本次填入的空，需页面提供逐空保存按钮。不会交卷。'));
   blankSetting.append(blankDescription, blankToggle);
+  const autoNextSetting = createElement('label', 'setting-row');
+  const autoNextDescription = createElement('div');
+  const autoNextToggle = createElement('input', 'switch');
+  autoNextToggle.type = 'checkbox';
+  autoNextToggle.setAttribute('role', 'switch');
+  autoNextToggle.setAttribute('aria-label', '单题模式自动下一题');
+  autoNextDescription.append(createElement('div', 'setting-title', '单题模式自动下一题'),
+    createElement('p', 'description', '单题考试答完后自动点击“下一题”并在跳转后继续答题；最后一题自动停止，绝不自动交卷。'));
+  autoNextSetting.append(autoNextDescription, autoNextToggle);
   const bankSettings = button('言溪设置', 'bank-settings');
   const aiSettings = button('AI 设置', 'ai-settings');
   settingsButtons.append(bankSettings, aiSettings);
@@ -168,7 +177,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   copyFallback.setAttribute('aria-label', '待复制的题目 Markdown');
   copyFallback.hidden = true;
   configurationContent.append(controls, sourceStatus);
-  if (!zjoocTest && !dependencies.embedded) configurationContent.append(blankSetting);
+  if (!zjoocTest && !dependencies.embedded) configurationContent.append(blankSetting, autoNextSetting);
   if (!zjoocTest) configurationContent.append(boundary);
   configuration.append(configurationSummary, configurationContent);
   const exchange = createAnswerExchangeView({ controller: dependencies.answer });
@@ -480,8 +489,12 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     phase.dataset.phase = state.reviewing ? 'running' : state.phase;
     if (source.value !== (state.source ?? '')) source.value = state.source ?? '';
     source.disabled = !enabled || saving || state.running || Boolean(state.sourceSaving);
-    if (!state.sourceSaving && state.sources) blankToggle.checked = state.sources.autoSaveBlanks === true;
+    if (!state.sourceSaving && state.sources) {
+      blankToggle.checked = state.sources.autoSaveBlanks === true;
+      autoNextToggle.checked = state.sources.autoNextQuestion === true;
+    }
     blankToggle.disabled = source.disabled || !state.sources || Boolean(state.sourcesError);
+    autoNextToggle.disabled = blankToggle.disabled || !dependencies.answer.setAutoNextQuestion;
     const notice = answerSourceNotice(state);
     const sourcesReady = Boolean(notice.first);
     configuration.hidden = !enabled;
@@ -519,9 +532,14 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     const saveLabel = paper?.scene === 'chapter-test' ? '保存' : '暂时保存';
     const allLoaded = state.papers?.length && state.papers.every(item => item.allLoaded);
     const reloadHint = zjoocTest ? '请等题目加载完成后刷新阅览。' : `请先在页面点「${saveLabel}」再刷新阅览。`;
+    const singleQuestionHint = paper?.pagination
+      ? paper.pagination.hasNext
+        ? '单题考试模式：当前页仅显示 1 题；答完可自动点击“下一题”（需在答题设置中开启）。'
+        : '单题考试模式：当前已是最后一题，请核对答案后手动交卷。'
+      : undefined;
     paperStatus.hidden = !state.rows.length || Boolean(allLoaded && !state.previewStale);
     paperStatus.textContent = state.previewStale ? `上次阅览（页面已更换）· ${state.rows.length} 题，请刷新阅览`
-      : zjoocTest ? `仅阅览已加载题目；尚未核实整卷题量。${reloadHint}` : `仅阅览已加载题目；整卷复检前${reloadHint}`;
+      : singleQuestionHint ?? (zjoocTest ? `仅阅览已加载题目；尚未核实整卷题量。${reloadHint}` : `仅阅览已加载题目；整卷复检前${reloadHint}`);
     paperStatus.dataset.kind = state.previewStale ? 'warning' : 'info';
     const completionLabels = { saving: '正在暂时保存…', submitting: '正在提交…', saved: '已暂时保存 · 待提交', submitted: '平台已确认提交成功', unconfirmed: '尚未确认保存或提交成功，请检查页面提示' };
     completion.hidden = !state.completion;
@@ -592,6 +610,10 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   blankToggle.addEventListener('change', () => {
     if (blankToggle.disabled || !canAct()) return;
     dependencies.answer.setAutoSaveBlanks(blankToggle.checked);
+  }, { signal });
+  autoNextToggle.addEventListener('change', () => {
+    if (autoNextToggle.disabled || !canAct()) return;
+    dependencies.answer.setAutoNextQuestion?.(autoNextToggle.checked);
   }, { signal });
   source.addEventListener('change', () => {
     if (!canAct()) return;

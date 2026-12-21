@@ -5,8 +5,8 @@ import { isPlatformUrl } from '../shared/sites';
 
 export type PageContext = 'chapter' | 'homework' | 'exam' | 'think-ladder' | 'zjooc-test' | 'zjooc-review' | 'generic';
 
-const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #realApp, #chatScroll, .questionLi, input[name="workAnswerId"], iframe';
-const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'realApp', 'chatScroll']);
+const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #submitTest, #realApp, #chatScroll, .questionLi, input[name="workAnswerId"], iframe';
+const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'submitTest', 'realApp', 'chatScroll']);
 
 function isEditorContent(element: Element): boolean {
   return Boolean(element.closest('.edui-editor-iframeholder'));
@@ -29,7 +29,7 @@ function changesPageStructure(record: MutationRecord): boolean {
   if (isEditorContent(target)) return false;
   switch (record.attributeName) {
     case 'src': return target.tagName === 'IFRAME';
-    case 'action': return target.matches('form#submitForm');
+    case 'action': return target.matches('form#submitForm, form#submitTest');
     case 'id': return PAGE_IDS.has(target.id) || PAGE_IDS.has(record.oldValue ?? '');
     case 'class': return target.classList.contains('questionLi') !== (record.oldValue ?? '').split(/\s+/).includes('questionLi');
     case 'name': return target.tagName === 'INPUT' && (target.getAttribute('name') === 'workAnswerId' || record.oldValue === 'workAnswerId');
@@ -87,7 +87,7 @@ export function readPageContext(doc: Document): PageContext {
     if (route !== 'generic') return route;
     // The chapter shell owns embedded work routes, including its chapter quiz.
     if (current.querySelector('#coursetree') && current.querySelector('iframe#iframe')) return 'chapter';
-    const workForm = current.querySelector<HTMLFormElement>('form#submitForm');
+    const workForm = current.querySelector<HTMLFormElement>('form#submitForm, form#submitTest');
     if (workForm && isExamUrl(workForm.action)) return 'exam';
     if (current.querySelector('#fanyaMarking .questionLi, #submitForm input[name="workAnswerId"]')) return 'homework';
     if (workForm && isHomeworkUrl(workForm.action)) return 'homework';
