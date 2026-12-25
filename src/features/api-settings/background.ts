@@ -1,6 +1,6 @@
 import { broadcastPublic, privateStorageReady, type BackgroundRoutes } from '../../core/background-context';
-import { requestChatCompletion } from './model-client';
-import { API_SETTINGS_KEY, apiOrigin, emptyApiConfig, normalizeApiConfig, validateApiConfig, type ApiConfig, type ApiStatus } from './types';
+import { requestChatCompletion, requestModelList } from './model-client';
+import { API_SETTINGS_KEY, apiOrigin, emptyApiConfig, normalizeApiConfig, normalizeApiEndpoint, validateApiConfig, validateApiCredentials, type ApiConfig, type ApiStatus } from './types';
 import { QUESTION_BANK_ORIGIN, QUESTION_BANK_SETTINGS_KEY, normalizeQuestionBankConfig } from '../question-bank/types';
 import { waitForProvider } from '../answer-pacing/background';
 import { PACING_SETTINGS_KEY } from '../answer-pacing/types';
@@ -45,6 +45,7 @@ export async function readApiStatus(): Promise<ApiStatus> {
 
 let testing = false;
 let activeTest: AbortController | undefined;
+let activeModelsFetch: AbortController | undefined;
 let configWrites = 0;
 let mutationTail = Promise.resolve();
 
@@ -52,6 +53,7 @@ let mutationTail = Promise.resolve();
 export function withApiConfigMutation<T>(operation: () => Promise<T>): Promise<T> {
   configWrites += 1;
   activeTest?.abort();
+  activeModelsFetch?.abort();
   const result = mutationTail.then(operation);
   mutationTail = result.then(() => undefined, () => undefined);
   return result.finally(() => { configWrites -= 1; });
@@ -80,6 +82,23 @@ export const apiSettingsRoutes: BackgroundRoutes = {
     await chrome.storage.local.set({ [API_SETTINGS_KEY]: emptyApiConfig() });
     if (previous.endpoint) { try { await releaseApiOrigin(previous.endpoint); } catch { /* The stored key was still cleared. */ } }
   }) },
+  'toolbox:api:models': { access: 'options', handle: async (message) => {
+    const endpoint = typeof message.endpoint === 'string' ? normalizeApiEndpoint(message.endpoint) : '';
+    const apiKey = typeof message.apiKey === 'string' ? message.apiKey.trim() : '';
+    validateApiCredentials({ endpoint, apiKey });
+    if (!await chrome.permissions.contains({ origins: [apiOrigin(endpoint)] })) throw new Error('请先授权填写的 API 域名。');
+    activeModelsFetch?.abort();
+    const abort = new AbortController();
+    activeModelsFetch = abort;
+    // Active-task extension API calls keep this short metadata request alive.
+    const keepAlive = setInterval(() => { void chrome.runtime.getPlatformInfo().catch(() => undefined); }, 15000);
+    try {
+      return await requestModelList({ endpoint, apiKey }, abort.signal);
+    } finally {
+      clearInterval(keepAlive);
+      if (activeModelsFetch === abort) activeModelsFetch = undefined;
+    }
+  } },
   'toolbox:api:test': { access: 'options', handle: async () => {
     if (testing) throw new Error('正在检查连接，请稍候。');
     if (configWrites) throw new Error('正在恢复或保存配置，请完成后再测试连接。');
@@ -108,8 +127,11 @@ export function subscribeStoredApi(): void {
   const changed = () => { void broadcastPublic({ type: 'toolbox:api:changed' }, ['chaoxing', 'zjooc']); };
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && (changes[API_SETTINGS_KEY] || changes[QUESTION_BANK_SETTINGS_KEY] || changes[PACING_SETTINGS_KEY])) activeTest?.abort();
-    if (area === 'local' && changes[API_SETTINGS_KEY]) changed();
+    if (area === 'local' && changes[API_SETTINGS_KEY]) {
+      activeModelsFetch?.abort();
+      changed();
+    }
   });
-  chrome.permissions.onRemoved.addListener(() => { activeTest?.abort(); changed(); });
+  chrome.permissions.onRemoved.addListener(() => { activeTest?.abort(); activeModelsFetch?.abort(); changed(); });
   chrome.permissions.onAdded.addListener(changed);
 }
