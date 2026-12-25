@@ -288,6 +288,10 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
     const prepared: PreparedQuestion = { question, images: [], suggestionTitle: '', suggestionOptions: '' };
     let input = prepared;
     if (question.images.length) {
+      const aiWithoutImages = regular.first === 'ai' && sources.ai.supportsImages !== true;
+      if (aiWithoutImages && !tryForce) {
+        return unresolved('本题含图片，当前模型未开启图片输入，未交给 AI 作答。如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。');
+      }
       try {
         const response = await page(current, target, { action: 'images', ...identity(target), ...(tryForce ? { force: true } : {}) });
         if (!response.prepared) throw new Error('图片未能完整读取。');
@@ -298,8 +302,10 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         if (!tryForce || source === 'bank') return unresolved(error instanceof Error ? error.message : '题目图片未能读取。');
         input = { ...prepared, omittedImages: question.images.map((_, i) => i + 1) };
       }
-      if (input.omittedImages?.length || (regular.first === 'ai' && sources.ai.supportsImages !== true)) {
-        if (!tryForce || source === 'bank') return unresolved('当前来源无法读取本题的全部配图。');
+      if (input.omittedImages?.length) {
+        if (!tryForce || source === 'bank') return unresolved('本题部分配图未能完整读取，未交给当前来源猜答。');
+        bestEffort = true;
+      } else if (aiWithoutImages) {
         bestEffort = true;
       }
     }
@@ -445,7 +451,7 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!sources.ai.enabled) throw new Error('AI 作答功能未启用，不能进行整卷复检。');
       if (!sources.ai.configured || !sources.ai.authorized) throw new Error('尚未配置并授权 AI 接口，不能进行整卷复检。');
       if (rows.some(row => row.target.question.images.length) && sources.ai.supportsImages !== true) {
-        throw new Error('整卷包含图片题，但当前模型未启用图片输入能力；请先在 API 设置中确认模型能力。');
+        throw new Error('整卷含图片题，当前模型未开启图片输入；如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。');
       }
 
       emit({ phase: 'running', message: '正在从页面重新核对全部答案；未完成时不会发送复检。', reviewProgress: `正在核对页面答案 0/${rows.length}` });

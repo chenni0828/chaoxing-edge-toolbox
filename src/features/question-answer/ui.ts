@@ -572,7 +572,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     else if (state.sourcesError || !state.sources) reviewReason = '正在读取 AI 配置，请稍候。';
     else if (!state.sources.ai.enabled) reviewReason = 'AI 作答功能未启用。';
     else if (!state.sources.ai.configured || !state.sources.ai.authorized) reviewReason = '尚未配置并授权 AI 接口。';
-    else if (hasImages && state.sources.ai.supportsImages !== true) reviewReason = '整卷含图片题，请先启用支持图片输入的模型。';
+    else if (hasImages && state.sources.ai.supportsImages !== true) reviewReason = '整卷含图片题，当前模型未开启图片输入；如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。';
     else if (incomplete.length) reviewReason = `还有 ${incomplete.length} 道题未完整作答。`;
     else if (state.running || saving || state.sourceSaving) reviewReason = state.reviewing ? '正在复检整卷…' : '当前已有其他答题任务。';
     reviewActions.hidden = !enabled || !reviewSupported;

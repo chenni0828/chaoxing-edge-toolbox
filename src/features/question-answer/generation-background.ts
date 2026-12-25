@@ -104,7 +104,7 @@ export async function resolveQuestionAnswer(
     if (signal.aborted) throw new QuestionGenerationError('已取消答题。');
     if (lookup || source === 'bank' || result.status === 'answer') return result;
     if (!plan.fallback) return { ...result, message: `言溪未返回可应用答案，本题保留待处理。${plan.message}` };
-    if (prepared.images.length && !sources.ai.supportsImages) return { ...result, message: '言溪未命中，当前 AI 模型未启用图片输入。' };
+    if (prepared.images.length && !sources.ai.supportsImages) return { ...result, message: '言溪未命中；本题含图片，当前模型未开启图片输入，如模型支持识图可在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。' };
     onStatus('言溪未返回可应用答案，正在准备 AI 补充…');
   } else if (source === 'prefer-bank') {
     onStatus(program ? '程序题将由 AI 生成代码…' : incomplete ? '本题含未识别文字，跳过言溪题库，正在使用 AI…' : '未配置言溪题库，正在使用 AI 答题…');

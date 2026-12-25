@@ -183,7 +183,7 @@ function snapshotForNormalization(item: QuestionReviewRequestItem): QuestionSnap
 export function buildQuestionReviewMessages(request: QuestionReviewRequest, config: ApiConfig): ChatMessage[] {
   if (!isQuestionReviewRequest(request)) throw new QuestionReviewError('整卷复检数据无效或超出大小限制，未发送模型。');
   if (request.items.some(item => item.images.length) && !config.supportsImages) {
-    throw new QuestionReviewError('当前模型未启用图片输入能力，含图片的整卷未发送复检。请在 API 设置中确认模型能力。');
+    throw new QuestionReviewError('整卷含图片题，当前模型未开启图片输入，未发送复检。如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。');
   }
   const imageOrder = request.items.flatMap(item => item.question.imageLabels.map((label, index) => ({
     questionId: item.questionId, label, imageNumber: index + 1,

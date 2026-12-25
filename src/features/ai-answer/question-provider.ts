@@ -12,7 +12,7 @@ export function buildQuestionAnswerMessages(prepared: PreparedQuestion, config: 
   if (question.textRecognition?.status === 'pending') throw new QuestionAiAnswerError('本页文字仍在识别，请稍候重新读取。');
   const missing = force ? prepared.omittedImages ?? [] : [];
   if (prepared.images.length + missing.length !== question.images.length) throw new QuestionAiAnswerError('图片未完整准备，已停止 AI 作答，未降级为纯文本。');
-  if (!force && question.images.length && !config.supportsImages) throw new QuestionAiAnswerError('当前模型未启用图片输入能力，图片题未交给 AI 猜答。请在 API 设置中确认模型能力。');
+  if (!force && question.images.length && !config.supportsImages) throw new QuestionAiAnswerError('本题含图片，当前模型未开启图片输入，未交给 AI 猜答。如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。');
   const positions = question.images.map((_, index) => index + 1);
   const attached = config.supportsImages ? positions.filter(position => !missing.includes(position)) : [];
   const replaceImages = (text: string): string => {
