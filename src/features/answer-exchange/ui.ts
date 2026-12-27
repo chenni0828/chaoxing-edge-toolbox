@@ -1,4 +1,4 @@
-import type { WorkspaceView } from '../workspace-registry';
+import type { ShellStatus, WorkspaceView } from '../workspace-registry';
 import type { ApplicableAnswer, QuestionAnswerController, QuestionAnswerState, QuestionSnapshot, QuestionTarget } from '../question-answer/types';
 import { readZjoocReviewedQuestions } from '../question-answer/adapters/zjooc';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
@@ -8,14 +8,23 @@ import { canExportQuestion, createAnswerBatch, parseExchangePack, resolveAnswerP
 import { buildAnswerPrompt, buildBankPrompt } from './prompt';
 import type { AnswerBatch, BankEntry } from './types';
 
+interface BankStore {
+  read(): Promise<BankEntry[]>;
+  save(entries: BankEntry[]): Promise<{ added: number; total: number }>;
+  clear(): Promise<void>;
+}
+
 interface Dependencies {
   controller: QuestionAnswerController;
-  bank?: {
-    read(): Promise<BankEntry[]>;
-    save(entries: BankEntry[]): Promise<{ added: number; total: number }>;
-    clear(): Promise<void>;
-  };
+  layout?: 'flat' | 'disclosure';
+  bank?: BankStore;
 }
+
+interface PageBankDependencies {
+  setShellStatus?(status: ShellStatus | undefined): void;
+  bank?: BankStore;
+}
+
 interface Preview {
   answers: Array<{ target: QuestionTarget; answer: ApplicableAnswer }>;
   entries: BankEntry[];
@@ -26,9 +35,9 @@ interface Preview {
   summary: string;
   rows: Array<{ title: string; message: string; collapsible?: boolean }>;
 }
+
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-/** Default folded; a manual expand is remembered for the lifetime of this page so a rebuilt panel cannot pop it open again. */
-let exchangeOpen = false;
+let disclosureOpen = false;
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -36,20 +45,25 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', 
   node.textContent = text;
   return node;
 }
-function button(text: string, action: string): HTMLButtonElement {
-  const node = element('button', 'button', text);
+
+function button(text: string, action: string, variant: 'default' | 'primary' | 'subtle' = 'default'): HTMLButtonElement {
+  const cls = variant === 'primary' ? 'button primary' : variant === 'subtle' ? 'button subtle' : 'button';
+  const node = element('button', cls, text);
   node.type = 'button';
   node.dataset.exchangeAction = action;
   return node;
 }
+
 function questionIdentity(state: QuestionAnswerState): string {
   return JSON.stringify(state.rows.map(row => [row.target.frameId, row.target.documentId, row.target.documentKey,
     row.target.scopeKey, row.target.question.key, row.target.question.fingerprint]));
 }
+
 function sameTarget(first: QuestionTarget, second: QuestionTarget): boolean {
   return first.frameId === second.frameId && first.documentId === second.documentId && first.documentKey === second.documentKey
     && first.scopeKey === second.scopeKey && first.question.key === second.question.key && first.question.fingerprint === second.question.fingerprint;
 }
+
 function answerText(question: QuestionSnapshot, answer: ApplicableAnswer): string {
   const selected = (ids: string[], options = question.options) => ids.map(id => {
     const option = options.find(item => item.id === id);
@@ -61,6 +75,7 @@ function answerText(question: QuestionSnapshot, answer: ApplicableAnswer): strin
   if (answer.matches) return answer.matches.map((id, index) => `${index + 1}. ${selected([id], question.fields[index]?.options)}`).join('\n');
   return (answer.children ?? []).map(child => `${question.children.findIndex(item => item.id === child.id) + 1}. ${selected(child.choices, question.children.find(item => item.id === child.id)?.options)}`).join('\n');
 }
+
 function questionText(question: QuestionSnapshot): string {
   const options = (values: QuestionSnapshot['options']) => values.map(option => `${option.label}. ${option.text}`).join('\n');
   const parts = [`题干：${question.stem}`];
@@ -81,41 +96,70 @@ function entryRows(entries: BankEntry[], answerLabel: string): Preview['rows'] {
 
 /** External answers are parsed and previewed before a separate user action writes or stores them. */
 export function createAnswerExchangeView(dependencies: Dependencies): WorkspaceView {
-  return createExchangeView(dependencies.controller, dependencies.bank);
+  return createExchangeView({
+    controller: dependencies.controller,
+    layout: dependencies.layout ?? 'flat',
+    bank: dependencies.bank,
+  });
 }
 
-export function createPageBankExchangeView(): WorkspaceView {
-  return createExchangeView();
+export function createPageBankExchangeView(dependencies: PageBankDependencies = {}): WorkspaceView {
+  return createExchangeView({
+    layout: 'page-bank',
+    setShellStatus: dependencies.setShellStatus,
+    bank: dependencies.bank,
+  });
 }
 
-function createExchangeView(controller?: QuestionAnswerController, bank = { read: readLocalBank, save: saveLocalBank, clear: clearLocalBank }): WorkspaceView {
-  const pageBank = !controller;
-  const root = element('details', 'answer-exchange');
-  root.open = pageBank || exchangeOpen;
-  root.addEventListener('toggle', () => { if (!pageBank) exchangeOpen = root.open; });
-  root.append(element('summary', '', '外部 AI 与本地题库'));
-  const content = element('div', 'answer-exchange-content');
-  const hint = element('p', 'answer-exchange-hint', '点击“复制当前全部（含提示词）”，把完整题目和答题要求交给其他 AI；再粘贴返回的 JSON 并解析填入。已有答案保留，插件不会自动提交。');
+function createExchangeView(options: {
+  controller?: QuestionAnswerController;
+  layout: 'flat' | 'disclosure' | 'page-bank';
+  setShellStatus?: (status: ShellStatus | undefined) => void;
+  bank?: BankStore;
+}): WorkspaceView {
+  const controller = options.controller;
+  const pageBank = options.layout === 'page-bank' || !controller;
+  const disclosure = options.layout === 'disclosure';
+  const bank = options.bank ?? { read: readLocalBank, save: saveLocalBank, clear: clearLocalBank };
+
+  const root = disclosure
+    ? element('details', 'cx-disclosure answer-exchange')
+    : pageBank
+      ? element('section', 'feature-view answer-exchange-page')
+      : element('section', 'cx-card answer-exchange answer-exchange-flat');
+
+  if (pageBank) root.setAttribute('aria-label', '批阅题库');
+  if (disclosure) {
+    (root as HTMLDetailsElement).open = disclosureOpen;
+    root.addEventListener('toggle', () => { disclosureOpen = (root as HTMLDetailsElement).open; });
+  }
+
+  const content = element('div', disclosure ? 'cx-disclosure-body answer-exchange-content' : 'answer-exchange-content');
+  const head = element('div', 'answer-exchange-head');
+  const headTitle = element('h4', 'cx-group-title', '外部 AI 与本地题库');
+  const bankCount = element('span', 'answer-exchange-count', '本地题库：待读取');
+  head.append(headTitle, bankCount);
+
+  const hint = element('p', 'answer-exchange-hint', '复制全部题目与格式要求交给外部 AI，再把返回的 JSON 粘贴回来解析填入。已有答案默认保留，绝不自动提交。');
   const promptActions = element('div', 'answer-exchange-actions');
-  const copyAnswers = button('复制当前全部（含提示词）', 'copy-answers');
+  const copyAnswers = button('复制题目与提示词', 'copy-answers');
   copyAnswers.title = '一次复制当前页面全部可导出的题目和答案格式要求';
-  const copyBank = button('复制题库生成提示词', 'copy-bank');
+  const copyBank = button('题库生成提示词', 'copy-bank');
   promptActions.append(copyAnswers, copyBank);
-  const pageBankHint = '从当前已批阅页面提取完整的纯文本单选题和判断题，只采纳逐题满分的答案。';
-  const extractBank = button('提取当前页题库', 'extract-page-bank');
-  extractBank.classList.add('primary');
-  const extractActions = element('div', 'answer-exchange-actions');
-  extractActions.append(extractBank);
+
+  const pageBankHint = '从当前已批阅测验提取满分纯文本单选题与判断题，核对后可复制 JSON 分享或存入本地题库。';
+  const extractBank = button('提取当前页题库', 'extract-page-bank', 'primary');
+
   const input = element('textarea', 'answer-exchange-input');
   input.setAttribute('aria-label', pageBank ? '题库 JSON' : '外部 AI 返回的答案或题库 JSON');
-  input.placeholder = pageBank ? '也可以粘贴题库 JSON' : '粘贴 AI 返回的答案或题库 JSON';
+  input.placeholder = pageBank ? '粘贴题库 JSON，或点击下方导入文件' : '粘贴 AI 返回的答案或题库 JSON';
   input.spellcheck = false;
   input.maxLength = MAX_FILE_BYTES;
+
   const importActions = element('div', 'answer-exchange-actions');
-  const parseFill = button('解析并填入', 'parse-fill');
-  parseFill.classList.add('primary');
+  const parseFill = button('解析并填入', 'parse-fill', 'subtle');
   const parse = button('仅解析预览', 'parse');
-  const fileLabel = element('label', 'button answer-exchange-file-label', '导入 JSON 文件');
+  const fileLabel = element('label', 'button answer-exchange-file-label', '导入 JSON');
   const file = element('input', 'answer-exchange-file');
   file.type = 'file';
   file.accept = '.json,application/json';
@@ -123,43 +167,75 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
   fileLabel.append(file);
   if (!pageBank) importActions.append(parseFill);
   importActions.append(parse, fileLabel);
+
   const bankLine = element('div', 'answer-exchange-bank-line');
-  const bankCount = element('p', 'answer-exchange-hint', '本地题库：待读取');
   const bankActions = element('div', 'answer-exchange-actions');
-  const match = button('匹配当前题目', 'match-bank');
+  const match = button('匹配本地题库', 'match-bank');
   const clear = button('清空本地题库', 'clear-bank');
+  clear.classList.add('compact');
   if (!pageBank) bankActions.append(match);
   bankActions.append(clear);
-  bankLine.append(bankCount, bankActions);
+  bankLine.append(bankActions);
+
   const confirmation = element('div', 'answer-exchange-confirm');
   confirmation.hidden = true;
   const confirmClear = button('确认清空', 'confirm-clear');
+  confirmClear.classList.add('compact');
   const cancelClear = button('取消', 'cancel-clear');
+  cancelClear.classList.add('compact');
   confirmation.append(element('p', '', '清空后将删除本机全部本地题库条目。'), confirmClear, cancelClear);
+
   const preview = element('section', 'answer-exchange-preview');
   preview.hidden = true;
   const summary = element('p', 'answer-exchange-hint');
   const rows = element('ol', 'answer-exchange-results');
   rows.setAttribute('aria-label', '导入匹配预览');
   const previewActions = element('div', 'answer-exchange-actions');
-  const apply = button('填写已匹配答案', 'apply');
-  apply.classList.add('primary');
+  const apply = button('填写已匹配答案', 'apply', 'subtle');
   const store = button('确认存入本地题库', 'store');
-  const copyJson = button('复制题库 JSON', 'copy-bank-json');
-  copyJson.classList.add('primary');
+  const copyJson = button('复制题库 JSON', 'copy-bank-json', 'subtle');
   if (!pageBank) previewActions.append(apply);
   if (pageBank) previewActions.append(copyJson);
   previewActions.append(store);
   preview.append(summary, rows, previewActions);
-  const status = element('p', 'answer-exchange-status');
+
+  const status = element('p', 'cx-banner answer-exchange-status');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
+
   const fallback = element('textarea', 'answer-exchange-input');
   fallback.readOnly = true;
   fallback.hidden = true;
   fallback.setAttribute('aria-label', pageBank ? '待手动复制的题库 JSON' : '待手动复制的全部题目与提示词');
-  content.append(hint, pageBank ? extractActions : promptActions, input, importActions, bankLine, confirmation, preview, status, fallback);
-  root.append(content);
+
+  let manageDisclosure: HTMLDetailsElement | undefined;
+  let manageSummary: HTMLElement | undefined;
+
+  if (pageBank) {
+    const hero = element('div', 'cx-hero');
+    const heroCopy = element('div', 'cx-hero-copy');
+    heroCopy.append(element('p', 'cx-hero-title', '批阅页题库提取'), hint);
+    hint.textContent = pageBankHint;
+    const heroActions = element('div', 'cx-hero-actions');
+    heroActions.append(extractBank);
+    hero.append(heroCopy, heroActions);
+
+    manageDisclosure = element('details', 'cx-disclosure');
+    manageSummary = element('summary', '', '导入 JSON 与管理本地题库');
+    const manageBody = element('div', 'cx-disclosure-body');
+    manageBody.append(input, importActions, bankLine, confirmation);
+    manageDisclosure.append(manageSummary, manageBody);
+
+    root.append(hero, status, fallback, preview, manageDisclosure);
+  } else if (disclosure) {
+    const summaryNode = element('summary', '', '外部 AI 与本地题库');
+    content.append(bankCount, hint, promptActions, input, importActions, bankLine, confirmation, preview, status, fallback);
+    root.append(summaryNode, content);
+  } else {
+    content.append(head, hint, promptActions, input, importActions, bankLine, confirmation, preview, status, fallback);
+    root.append(content);
+  }
+
   const listeners = new AbortController();
   const { signal } = listeners;
   let settings: Settings | undefined;
@@ -172,6 +248,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
   let batch: AnswerBatch | undefined;
   let pending: Preview | undefined;
   let count: number | undefined;
+  let bankLoaded = false;
 
   function enabled(): boolean { return Boolean(settings && isFeatureEnabled(settings, 'question-answer')); }
   function available(): boolean { return enabled() && !saving && !busy && !state?.running && !state?.previewing && !state?.sourceSaving && !disposed; }
@@ -182,6 +259,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     status.textContent = message;
     status.dataset.kind = error ? 'error' : 'success';
   }
+
   function render(): void {
     if (disposed) return;
     const ready = available();
@@ -189,7 +267,14 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     copyAnswers.disabled = !currentQuestions() || !currentRows().some(row => canExportQuestion(row.target.question));
     copyBank.disabled = !ready;
     extractBank.disabled = !ready;
-    if (pageBank) hint.textContent = settings && !enabled() ? '请在功能设置中启用「题库与 AI 答题」。' : pageBankHint;
+    if (pageBank) {
+      hint.textContent = settings && !enabled() ? '请在全局设置中启用「题库与 AI 答题」。' : pageBankHint;
+      options.setShellStatus?.({
+        badge: !enabled() ? '功能已关闭' : busy ? '处理中' : '就绪',
+        tone: !enabled() ? 'warning' : 'active',
+        detail: count === undefined ? '本地题库待读取' : `本地题库 ${count} 条`,
+      });
+    }
     input.disabled = file.disabled = !ready;
     parseFill.disabled = parse.disabled = !ready || !input.value.trim();
     match.disabled = !currentQuestions();
@@ -197,6 +282,9 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     confirmClear.disabled = cancelClear.disabled = !ready;
     fileLabel.dataset.disabled = String(!ready);
     bankCount.textContent = count === undefined ? '本地题库：待读取' : `本地题库：${count} 条`;
+    if (manageSummary) {
+      manageSummary.textContent = count === undefined ? '导入 JSON 与管理本地题库' : `导入 JSON 与管理本地题库（${count} 条）`;
+    }
     preview.hidden = !pending;
     apply.disabled = !currentQuestions() || !pending?.answers.length || pending.identity !== identity || !controller?.applyImportedAnswers;
     store.disabled = !ready || !pending?.entries.length || pending.stored;
@@ -205,6 +293,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     copyJson.disabled = !ready;
     if (!ready) confirmation.hidden = true;
   }
+
   function showPreview(value: Preview): void {
     pending = value;
     summary.textContent = value.summary;
@@ -220,6 +309,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     }
     render();
   }
+
   function resetPreview(): void {
     pending = undefined;
     rows.replaceChildren();
@@ -227,6 +317,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     fallback.hidden = true;
     fallback.value = '';
   }
+
   function bankPreview(entries: BankEntry[], source: Preview['source']): Preview {
     const answers: Preview['answers'] = [];
     const details = source === 'import' ? entryRows(entries, '建议答案') : [];
@@ -246,6 +337,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
       summary: pageBank ? `导入题库 ${entries.length} 条。请核对后确认存入本地题库。`
         : `${source === 'local-bank' ? '本地题库' : '导入题库'} ${entries.length} 条；当前 ${current.length} 题，可填写 ${answers.length} 题，冲突 ${conflicts} 题${readOnly ? `，只读 ${readOnly} 题` : ''}。${current.length ? '请核对后填写。' : '可先展开核对全部条目，确认存入后再读取页面题目。'}` };
   }
+
   function applyPreview(): void {
     if (!currentQuestions() || !pending?.answers.length || pending.identity !== identity
         || !controller?.applyImportedAnswers) {
@@ -268,6 +360,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
       }
     });
   }
+
   function parseInput(autoFill: boolean): void {
     if (!available()) return;
     ++revision;
@@ -278,8 +371,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
       if (pack.mode === 'bank') {
         showPreview(bankPreview(pack.items, 'import'));
         tell('已解析题库并预览，尚未保存。');
-      }
-      else {
+      } else {
         if (pageBank) throw new Error('此处仅支持导入题库 JSON。');
         if (!batch || !state || state.previewStale) throw new Error('请先复制当前题目提示词，再导入同一批题目的答案。');
         const resolvedAnswers = resolveAnswerPack(pack, batch);
@@ -306,6 +398,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     } catch (error) { tell(error instanceof Error ? error.message : '无法解析导入内容，请检查 JSON 格式。', true); }
     render();
   }
+
   function extractPageBank(): void {
     if (!available()) return;
     ++revision;
@@ -328,6 +421,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     } else tell(`当前页 ${review.total} 题均未达到题库导入条件。`, true);
     render();
   }
+
   function copyPrompt(answerMode: boolean): void {
     if (!available() || (answerMode && !currentQuestions())) return;
     let text: string;
@@ -347,6 +441,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     } catch (error) { tell(error instanceof Error ? error.message : '没有可导出的完整纯文本题目。', true); render(); return; }
     void copyText(text, copiedMessage, '提示词', answerMode ? '图片、缺字和暂不支持的题目已跳过。' : '');
   }
+
   async function copyText(text: string, copiedMessage: string, label: string, fallbackNote = ''): Promise<void> {
     const current = ++revision;
     busy = true;
@@ -367,6 +462,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
       }
     } finally { if (current === revision) { busy = false; render(); } }
   }
+
   async function loadBank(matchQuestions: boolean): Promise<void> {
     if (!available() || (matchQuestions && !currentQuestions())) return;
     const current = ++revision;
@@ -377,6 +473,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
       const entries = await bank.read();
       if (disposed || current !== revision) return;
       count = entries.length;
+      bankLoaded = true;
       if (matchQuestions) {
         showPreview(bankPreview(entries, 'local-bank'));
         tell('已匹配并预览本地题库，尚未填写。');
@@ -391,7 +488,7 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
   copyJson.addEventListener('click', () => {
     if (!available() || !pending?.fromPage) return;
     try {
-      void copyText(serializeBankPack(pending.entries), '已复制题库 JSON，可粘贴到「外部 AI 与本地题库」中导入。', '题库 JSON');
+      void copyText(serializeBankPack(pending.entries), '已复制题库 JSON，可粘贴到「复检 · 导入」中导入。', '题库 JSON');
     } catch (error) { tell(error instanceof Error ? error.message : '题库 JSON 生成失败。', true); }
   }, { signal });
   input.addEventListener('input', () => { if (busy) return; ++revision; resetPreview(); confirmation.hidden = true; status.textContent = ''; render(); }, { signal });
@@ -417,7 +514,12 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     })();
   }, { signal });
   match.addEventListener('click', () => { void loadBank(true); }, { signal });
-  root.addEventListener('toggle', () => { if (root.open && count === undefined) void loadBank(false); }, { signal });
+  if (disclosure) {
+    root.addEventListener('toggle', () => { if ((root as HTMLDetailsElement).open && count === undefined) void loadBank(false); }, { signal });
+  }
+  manageDisclosure?.addEventListener('toggle', () => {
+    if (manageDisclosure?.open && count === undefined) void loadBank(false);
+  }, { signal });
   apply.addEventListener('click', applyPreview, { signal });
   store.addEventListener('click', () => {
     if (!available() || !pending?.entries.length || pending.stored) return;
@@ -463,7 +565,11 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
     identity = nextIdentity;
     state = next;
     render();
+    if (!bankLoaded && available() && (!disclosure || (root as HTMLDetailsElement).open)) {
+      void loadBank(false);
+    }
   });
+
   render();
   return {
     element: root,
@@ -479,7 +585,12 @@ function createExchangeView(controller?: QuestionAnswerController, bank = { read
         resetPreview();
       }
       render();
-      if (pageBank && root.open && count === undefined && !wasEnabled) void loadBank(false);
+      if (!bankLoaded && enabled() && (!disclosure || (root as HTMLDetailsElement).open)) {
+        void loadBank(false);
+      }
+    },
+    refresh() {
+      if (!bankLoaded && available() && (!disclosure || (root as HTMLDetailsElement).open)) void loadBank(false);
     },
     dispose() { disposed = true; ++revision; unsubscribe?.(); listeners.abort(); batch = undefined; pending = undefined; root.remove(); },
   };

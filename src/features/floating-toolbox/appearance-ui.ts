@@ -5,7 +5,7 @@ export function mountAppearanceSettings(root: HTMLElement): () => void {
   root.innerHTML = `<div class="card appearance-card">
     <div class="section-heading appearance-heading"><div><h2>悬浮框</h2><p>位置与显示状态在学习页面间同步。</p></div><span class="appearance-save-badge">自动保存</span></div>
     <div class="appearance-content">
-      <div class="field appearance-mode"><div><label class="control-title" for="floating-state">显示状态</label><p id="floating-state-help" class="field-help">小圆点可点击恢复，隐藏期间任务继续。</p></div><select id="floating-state" aria-describedby="floating-state-help" disabled><option value="minimized">收起为迷你工具栏</option><option value="expanded">展开工作区</option><option value="hidden">隐藏为小圆点</option></select></div>
+      <div class="field appearance-mode"><div><label class="control-title" for="floating-state">显示状态</label><p id="floating-state-help" class="field-help">小圆点可点击恢复，隐藏期间任务继续。</p></div><select id="floating-state" aria-describedby="floating-state-help" disabled><option value="minimized">收起为单行工具栏</option><option value="expanded">展开工作区</option><option value="hidden">隐藏为小圆点</option></select></div>
       <section class="preference-actions" aria-labelledby="floating-reset-title">
         <h3 id="floating-reset-title">恢复偏好</h3>
         <div class="preference-action"><div><p class="control-title">默认位置</p><p id="floating-position-help" class="field-help">移回页面右侧，保留当前显示状态。</p></div><button class="secondary reset-position" type="button" aria-describedby="floating-position-help" disabled>复位位置</button></div>

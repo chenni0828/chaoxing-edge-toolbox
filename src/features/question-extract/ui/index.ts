@@ -23,15 +23,23 @@ export function createQuestionExtractView(dependencies: QuestionExtractViewDepen
   const { signal } = listeners;
   const root = document.createElement('section');
   const viewId = `cx-question-extract-${++nextViewId}`;
-  root.className = 'feature-view';
+  root.className = 'feature-view question-extract-view';
   root.setAttribute('aria-label', '题目提取');
   root.innerHTML = `
-    <div class="section-heading"><div><h3 class="section-title">题目提取</h3><p class="description">提取题干、选项与图片链接，逐题预览并复制。</p></div><button class="button subtle" data-action="extract" type="button">提取题目</button></div>
-    <p class="refresh-note" hidden>重新提取会替换当前题目和预览中的编辑内容。</p>
-    <div class="empty"><p data-empty-text>点击“提取题目”，选择需要的题目后复制。</p><button class="button" data-action="enable" type="button" hidden>启用题目提取</button></div>
+    <div class="cx-hero">
+      <div class="cx-hero-top">
+        <div class="cx-hero-copy">
+          <p class="cx-hero-title">题目提取</p>
+          <p class="cx-hero-sub">提取题干、选项与图片链接，逐题预览并复制。</p>
+        </div>
+        <button class="button primary" data-action="extract" type="button">提取题目</button>
+      </div>
+      <p class="refresh-note" hidden>重新提取会替换当前题目和预览中的编辑内容。</p>
+    </div>
+    <div class="empty"><p data-empty-text>点击上方“提取题目”，选择需要的题目后复制。</p><button class="button compact" data-action="enable" type="button" hidden>启用题目提取</button></div>
     <div class="results" hidden>
       <p class="summary"></p><nav class="question-list" aria-label="选择题目"></nav>
-      <div class="navigation"><button class="button" data-action="previous" type="button">← 上一题</button><span class="counter" aria-live="polite"></span><button class="button" data-action="next" type="button">下一题 →</button></div>
+      <div class="navigation"><button class="button compact" data-action="previous" type="button">← 上一题</button><span class="counter" aria-live="polite"></span><button class="button compact" data-action="next" type="button">下一题 →</button></div>
       <label class="editor-label" for="${viewId}-markdown">本题预览 · Markdown</label><textarea class="editor" id="${viewId}-markdown" spellcheck="false" aria-describedby="${viewId}-hint"></textarea>
       <p class="editor-hint" id="${viewId}-hint">可直接修改；切换题目会保留编辑，复制全部也会采用编辑内容。</p>
       <div class="copy-actions"><button class="button primary" data-action="copy-one" type="button">复制本题</button><button class="button" data-action="copy-all" type="button">复制全部</button></div>
@@ -124,19 +132,22 @@ export function createQuestionExtractView(dependencies: QuestionExtractViewDepen
   function render(): void {
     if (disposed) return;
     const active = enabled();
+    const hasResults = active && drafts.length > 0;
     extractButton.disabled = !active || extracting || copying || saving;
     extractButton.textContent = extracting ? '提取中…' : hasExtracted ? '重新提取' : '提取题目';
+    // Keep a single primary CTA: promote "复制本题" once results exist.
+    extractButton.className = hasResults ? 'button compact' : 'button primary compact';
     results.setAttribute('aria-busy', String(extracting));
-    refreshNote.hidden = !drafts.length || !active;
-    results.hidden = !active || !drafts.length;
-    empty.hidden = active && drafts.length > 0;
+    refreshNote.hidden = !hasResults;
+    results.hidden = !hasResults;
+    empty.hidden = hasResults;
     if (!settings) emptyText.textContent = '正在读取工具箱设置…';
-    else if (!settings.enabled) emptyText.textContent = '工具箱已暂停。打开上方“启用工具箱”即可恢复操作。';
+    else if (!settings.enabled) emptyText.textContent = '工具箱已暂停，开启顶部开关后即可提取题目。';
     else if (!active) emptyText.textContent = '题目提取已关闭，启用后即可在当前页面提取。';
     else if (extracting) emptyText.textContent = '正在读取页面题目，请稍候…';
     else if (extractionError) emptyText.textContent = extractionError;
     else if (hasExtracted) emptyText.textContent = '未找到可识别的题目。等待题目加载后重新提取。';
-    else emptyText.textContent = '点击“提取题目”，选择需要的题目后复制。';
+    else emptyText.textContent = '点击上方“提取题目”，选择需要的题目后复制。';
     enableButton.hidden = !settings?.enabled || active;
     enableButton.disabled = saving;
     summary.textContent = `共 ${drafts.length} 题${frameCount > 1 ? ` · 来自 ${frameCount} 个页面区域` : ''}，选择一题查看。`;
@@ -218,7 +229,6 @@ export function createQuestionExtractView(dependencies: QuestionExtractViewDepen
       announce(`自动复制未完成，已选中${all ? '全部题目' : '本题内容'}。请按 Ctrl+C 手动复制。`, 'error');
     } finally {
       copying = false;
-      // Do not rerender the textarea here: its selection is the clipboard fallback.
       copyOne.disabled = !drafts[selectedIndex]?.text.trim() || !enabled();
       copyAll.disabled = !drafts.some((draft) => draft.text.trim()) || !enabled();
       copyOne.textContent = '复制本题';

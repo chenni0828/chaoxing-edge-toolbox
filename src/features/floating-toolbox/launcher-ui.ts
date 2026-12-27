@@ -2,7 +2,8 @@ import { getApiStatus } from '../api-settings/client';
 import { openSettings } from '../../platform/settings-navigation';
 import { getPlatform, isSupportedUrl } from '../../shared/sites';
 import { isThinkLadderUrl } from '../ai-answer/adapters/think-ladder';
-import { isHomeworkUrl } from '../../platform/page-context';
+import { isChapterStudyUrl } from '../chapter-study/adapters/chapter';
+import { isExamUrl, isHomeworkUrl } from '../../platform/page-context';
 import { icon } from './icons';
 
 /** Compact launcher only. In-page feature workspaces own question and answer interaction. */
@@ -55,16 +56,25 @@ export function mountToolboxLauncher(root: HTMLElement): () => void {
       supported = Boolean(platform);
       const zjooc = platform?.id === 'zjooc';
       apiSummary.hidden = zjooc;
+      const chapter = supported && tab?.url && isChapterStudyUrl(tab.url);
       const ladder = supported && tab?.url && isThinkLadderUrl(tab.url);
+      const exam = supported && tab?.url && isExamUrl(tab.url);
       const homework = supported && tab?.url && isHomeworkUrl(tab.url);
       pageHint.textContent = supported
-        ? zjooc ? '浙学平台' : ladder ? '思维阶梯练习页' : homework ? '学习通作业页' : '学习通网页'
+        ? zjooc ? '浙学平台'
+          : chapter ? '学习通章节学习页'
+            : ladder ? '思维阶梯练习页'
+              : exam ? '学习通考试页'
+                : homework ? '学习通作业页'
+                  : '学习通网页'
         : '当前页面不支持';
       pageDetails.textContent = supported
         ? zjooc ? '阶段测试页可用题库和 AI 答题；批阅页可提取题库；课程学习详情页可启用自动学习。'
-          : ladder ? '“答题”中生成并填入简答题回答；“思维阶梯”中粘贴、提取题目。'
-          : homework ? '在“作业”工作区允许粘贴、提取题目；AI 作答目前仅支持思维阶梯。'
-            : '可打开页面工具，使用允许粘贴与题目提取，题目以页面识别结果为准。'
+          : chapter ? '可自动学习视频、文档与章节测验，在悬浮框内切换进度、测验与设置。'
+            : ladder ? '支持 AI 逐题生成并填入简答题，也可切换至题目提取与允许粘贴。'
+              : exam ? '支持题库与 AI 逐题答题、单题自动下一题、整卷复检及题目提取。'
+                : homework ? '支持题库与 AI 逐题答题、填空自动保存、整卷复检及题目提取。'
+                  : '打开悬浮工具箱，使用允许粘贴、题目提取与快速查题功能。'
         : '请切换到学习通（chaoxing.com）或浙学（www.zjooc.cn）页面。';
       panelNote.textContent = supported ? '' : '工具箱仅在已支持的网站内可用';
       if (!zjooc) void inspectApi();
