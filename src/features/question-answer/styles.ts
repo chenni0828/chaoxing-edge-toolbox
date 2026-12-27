@@ -1,7 +1,9 @@
 export const questionAnswerStyles = `
 .question-answer-view { display: grid; gap: 8px; }
 .answer-embedded-bar { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--border-inner); border-radius: var(--radius-md); background: var(--surface-page); }
+.answer-source-alert { display: grid; gap: 6px; padding-top: 2px; }
 .answer-settings-actions, .answer-actions, .answer-result-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.question-answer-view .cx-hero-actions > [data-answer-action="stop"] { flex: 1 1 auto; }
 .answer-review-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .answer-review-status { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .answer-review-status[data-kind="error"], .answer-review-status[data-kind="suspect"] { color: var(--error-text); }

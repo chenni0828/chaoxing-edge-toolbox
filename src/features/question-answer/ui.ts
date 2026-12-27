@@ -9,6 +9,7 @@ import { canPreviewQuestions } from './permissions';
 import { createQuestionImages } from './question-images';
 import { createAnswerExchangeView } from '../answer-exchange/ui';
 import { isCompleteApplicableAnswer } from './review';
+import { PROJECT_HOMEPAGE_URL } from '../update-check/types';
 
 export interface QuestionAnswerViewDependencies {
   answer: QuestionAnswerController;
@@ -217,19 +218,21 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     layout: embedded ? 'disclosure' : 'flat',
   });
 
-  // Settings controls (standalone mode only)
+  // Settings controls (standalone mode only: compact horizontal high-frequency card + collapsed disclosure)
   const sourceCard = createElement('section', 'cx-card');
-  const sourceLabel = createElement('label', 'cx-form-stack');
-  sourceLabel.append(createElement('span', 'cx-group-title', '答案来源'));
+  const sourceLabel = createElement('label', 'cx-form-row');
+  sourceLabel.append(createElement('span', 'setting-title', '答案来源'));
   const source = createElement('select');
   source.setAttribute('aria-label', '答案来源');
-  for (const [value, text] of [['', '请选择答题来源'], ['prefer-bank', '言溪优先，AI 补充'], ['bank', '仅言溪'], ['ai', '仅 AI']]) {
+  for (const [value, text] of [['', '请选择来源'], ['prefer-bank', '言溪优先，AI 补充'], ['bank', '仅言溪'], ['ai', '仅 AI']]) {
     const option = createElement('option', '', text);
     option.value = value;
     option.disabled = !value;
     source.append(option);
   }
   sourceLabel.append(source);
+  const sourceAlert = createElement('div', 'answer-source-alert');
+  sourceAlert.hidden = true;
   const sourceStatus = createElement('p', 'cx-banner answer-config-status');
   sourceStatus.setAttribute('role', 'status');
   sourceStatus.setAttribute('aria-live', 'polite');
@@ -238,45 +241,66 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const aiSettings = button('AI 设置', 'ai-settings', 'compact');
   const recheck = button('重新检查', 'refresh-sources', 'compact');
   settingsButtons.append(bankSettings, aiSettings, recheck);
-  const cacheSetting = createElement('label', 'cx-form-row');
-  const cacheDescription = createElement('div');
-  const cacheHelp = createElement('p', 'description', '关闭浏览器自动清除；重试或覆盖单题时跳过缓存。');
-  const cacheToggle = createElement('input', 'switch');
-  cacheToggle.type = 'checkbox';
-  cacheToggle.setAttribute('role', 'switch');
-  cacheToggle.setAttribute('aria-label', '会话内缓存已答结果');
-  cacheDescription.append(createElement('div', 'setting-title', '会话内缓存已答结果'), cacheHelp);
-  cacheSetting.append(cacheDescription, cacheToggle);
-  const cacheActions = createElement('div', 'answer-settings-actions');
-  const clearCacheButton = button('清空本次缓存', 'clear-cache', 'compact');
-  cacheActions.append(clearCacheButton);
-  sourceCard.append(sourceLabel, sourceStatus, settingsButtons, createElement('hr', 'cx-divider'), cacheSetting, cacheActions);
+  sourceAlert.append(sourceStatus, settingsButtons);
+  sourceCard.append(sourceLabel, sourceAlert);
 
-  const sceneRulesCard = createElement('section', 'cx-card');
-  sceneRulesCard.append(createElement('h4', 'cx-group-title', '本页规则'));
   const blankSetting = createElement('label', 'cx-form-row');
-  const blankDescription = createElement('div');
+  blankSetting.title = '仅保存本次填入的空（需页面提供逐空保存按钮），绝不交卷';
   const blankToggle = createElement('input', 'switch');
   blankToggle.type = 'checkbox';
   blankToggle.setAttribute('role', 'switch');
   blankToggle.setAttribute('aria-label', '自动保存填空题');
-  blankDescription.append(createElement('div', 'setting-title', '自动保存填空题'),
-    createElement('p', 'description', '仅保存本次填入的空（需页面提供逐空保存按钮），绝不交卷。'));
-  blankSetting.append(blankDescription, blankToggle);
+  blankSetting.append(createElement('span', 'setting-title', '自动保存填空题'), blankToggle);
 
   const autoNextSetting = createElement('label', 'cx-form-row');
-  const autoNextDescription = createElement('div');
+  autoNextSetting.title = '单题考试答完后自动点击「下一题」并继续答题；最后一题自动停止';
   const autoNextToggle = createElement('input', 'switch');
   autoNextToggle.type = 'checkbox';
   autoNextToggle.setAttribute('role', 'switch');
   autoNextToggle.setAttribute('aria-label', '单题模式自动下一题');
-  autoNextDescription.append(createElement('div', 'setting-title', '单题模式自动下一题'),
-    createElement('p', 'description', '单题考试答完后自动点击“下一题”并继续答题；最后一题自动停止。'));
-  autoNextSetting.append(autoNextDescription, autoNextToggle);
+  autoNextSetting.append(createElement('span', 'setting-title', '单题模式自动下一题'), autoNextToggle);
+
+  if (homeworkScene || examScene) {
+    sourceCard.append(createElement('hr', 'cx-divider'), blankSetting);
+  }
+  if (examScene) {
+    sourceCard.append(createElement('hr', 'cx-divider'), autoNextSetting);
+  }
+
+  const cacheSetting = createElement('label', 'cx-form-row');
+  cacheSetting.title = '同卷刷新或重跑直接复用，关闭浏览器自动清除；重试或覆盖会重新请求';
+  const cacheToggle = createElement('input', 'switch');
+  cacheToggle.type = 'checkbox';
+  cacheToggle.setAttribute('role', 'switch');
+  cacheToggle.setAttribute('aria-label', '会话内缓存已答结果');
+  cacheSetting.append(createElement('span', 'setting-title', '会话内缓存已答结果'), cacheToggle);
+  const cacheHelp = createElement('p', 'editor-hint', '关闭浏览器自动清除；重试或覆盖单题时跳过缓存。');
+  const cacheActions = createElement('div', 'answer-settings-actions');
+  const clearCacheButton = button('清空本次缓存', 'clear-cache', 'compact');
+  cacheActions.append(clearCacheButton);
+
+  const moreLinks = createElement('div', 'cx-inline-links');
+  const moreBankLink = button('言溪设置', 'more-bank-settings', 'compact');
+  const moreAiLink = button('AI 设置', 'more-ai-settings', 'compact');
+  const moreFeatureLink = button('功能设置', 'more-feature-settings', 'compact');
+  const moreGithubLink = createElement('a', 'text-button', 'GitHub 首页');
+  moreGithubLink.href = PROJECT_HOMEPAGE_URL;
+  moreGithubLink.target = '_blank';
+  moreGithubLink.rel = 'noopener noreferrer';
+  moreLinks.append(moreBankLink, moreAiLink, moreFeatureLink, moreGithubLink);
 
   const boundary = createElement('p', 'editor-hint answer-boundary', zjoocTest
-    ? '支持当前已加载的单选题和判断题；已有答案默认保留。请核对后在浙学页面手动提交。'
-    : '仅处理当前已加载题目；已有答案默认保留。独立作业与考试填写后停留，由你核对交卷。');
+    ? '支持当前已加载的单选题和判断题；已有答案默认保留，核对后手动提交。'
+    : '仅处理当前已加载题目；已有答案默认保留，独立作业与考试填写后停留交卷。');
+
+  const moreDisclosure = createElement('details', 'cx-disclosure');
+  const moreBody = createElement('div', 'cx-disclosure-body');
+  moreBody.append(cacheSetting, cacheHelp, cacheActions);
+  if (dependencies.allowPasteView) {
+    moreBody.append(createElement('hr', 'cx-divider'), dependencies.allowPasteView.element);
+  }
+  moreBody.append(createElement('hr', 'cx-divider'), moreLinks, boundary);
+  moreDisclosure.append(createElement('summary', '', '缓存与全局设置'), moreBody);
 
   let segmented: SegmentedControl<'questions' | 'tools' | 'settings'> | undefined;
   let reviewDisclosure: HTMLDetailsElement | undefined;
@@ -293,26 +317,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     toolsPanel.append(reviewCard, exchange.element);
 
     const settingsPanel = createElement('div', 'cx-tab-panel');
-    settingsPanel.append(sourceCard);
-    const hasSceneSwitches = homeworkScene || examScene || Boolean(dependencies.allowPasteView);
-    if (hasSceneSwitches) {
-      let appended = false;
-      if (homeworkScene || examScene) {
-        sceneRulesCard.append(blankSetting);
-        appended = true;
-      }
-      if (examScene) {
-        if (appended) sceneRulesCard.append(createElement('hr', 'cx-divider'));
-        sceneRulesCard.append(autoNextSetting);
-        appended = true;
-      }
-      if (dependencies.allowPasteView) {
-        if (appended) sceneRulesCard.append(createElement('hr', 'cx-divider'));
-        sceneRulesCard.append(dependencies.allowPasteView.element);
-      }
-      settingsPanel.append(sceneRulesCard);
-    }
-    settingsPanel.append(boundary);
+    settingsPanel.append(sourceCard, moreDisclosure);
 
     segmented = createSegmentedControl({
       ariaLabel: '答题视图切换',
@@ -682,9 +687,11 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
 
     sourceStatus.textContent = notice.message;
     sourceStatus.dataset.kind = sourcesReady ? 'success' : 'warning';
-    sourceStatus.hidden = !enabled;
+    bankSettings.hidden = state.source === 'ai';
+    aiSettings.hidden = state.source === 'bank';
     recheck.hidden = !state.sourcesError;
     recheck.disabled = state.running;
+    sourceAlert.hidden = !enabled || (sourcesReady && !state.sourcesError);
 
     sourceBannerText.textContent = notice.message;
     sourceBanner.hidden = embedded || !enabled || sourcesReady || segmented?.active() === 'settings';
@@ -868,6 +875,9 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   }, { signal });
   bankSettings.addEventListener('click', () => { void openSettings('question-bank'); }, { signal });
   aiSettings.addEventListener('click', () => { void openSettings('api'); }, { signal });
+  moreBankLink.addEventListener('click', () => { void openSettings('question-bank'); }, { signal });
+  moreAiLink.addEventListener('click', () => { void openSettings('api'); }, { signal });
+  moreFeatureLink.addEventListener('click', () => { void openSettings('features'); }, { signal });
   featureSettings.addEventListener('click', () => { void openSettings('features'); }, { signal });
   recheck.addEventListener('click', () => dependencies.answer.refreshSources(), { signal });
   inspect.addEventListener('click', () => { if (!inspect.disabled) dependencies.answer.preview?.(); }, { signal });
