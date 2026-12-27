@@ -8,8 +8,13 @@ export interface BackgroundRoute {
 }
 export type BackgroundRoutes = Record<string, BackgroundRoute>;
 
-/** Set the entire local area to trusted contexts before any feature accesses secrets. */
-export const privateStorageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+/** Set local and session storage areas to trusted contexts before any feature accesses secrets or caches. */
+export const privateStorageReady = Promise.all([
+  chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
+  typeof chrome.storage.session?.setAccessLevel === 'function'
+    ? chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+    : Promise.resolve(),
+]).then(() => undefined);
 
 export function isExtensionPage(sender: chrome.runtime.MessageSender): boolean {
   return sender.id === chrome.runtime.id && Boolean(sender.url?.startsWith(chrome.runtime.getURL('')));

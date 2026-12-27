@@ -3,11 +3,12 @@ import { readApiStatus } from '../api-settings/background';
 import { readQuestionBankStatus } from '../question-bank/background';
 import { readStoredSettings } from '../toolbox-settings/background';
 import { isFeatureEnabled } from '../toolbox-settings/types';
+import { clearSessionCache, countSessionCache } from './session-cache';
 import { ANSWER_PREFERENCES_KEY, type AnswerSourceMode, type AnswerSourcesStatus } from './types';
 
 const isSource = (value: unknown): value is AnswerSourceMode => value === 'ai' || value === 'bank' || value === 'prefer-bank';
 
-interface AnswerPreferences { source: AnswerSourceMode | null; autoSaveBlanks: boolean; autoNextQuestion: boolean }
+interface AnswerPreferences { source: AnswerSourceMode | null; autoSaveBlanks: boolean; autoNextQuestion: boolean; sessionCache: boolean }
 
 const AUTO_NEXT_RUN_KEY = 'toolbox.question-answer.auto-next-run.v1';
 const AUTO_NEXT_TTL_MS = 90_000;
@@ -19,11 +20,12 @@ interface AutoNextRunEntry {
 }
 
 function parsePreferences(raw: unknown): AnswerPreferences {
-  const value = raw as { version?: unknown; source?: unknown; autoSaveBlanks?: unknown; autoNextQuestion?: unknown } | undefined;
+  const value = raw as { version?: unknown; source?: unknown; autoSaveBlanks?: unknown; autoNextQuestion?: unknown; sessionCache?: unknown } | undefined;
   return {
     source: value?.version === 1 && isSource(value.source) ? value.source : null,
     autoSaveBlanks: value?.version === 1 && value.autoSaveBlanks === true,
     autoNextQuestion: value?.version === 1 && value.autoNextQuestion === true,
+    sessionCache: value?.version === 1 ? value.sessionCache !== false : true,
   };
 }
 
@@ -74,11 +76,19 @@ function withAutoNextStore<T>(operation: (store: Record<string, AutoNextRunEntry
 
 /** Only the user's selected mode and public booleans leave the background; no provider is contacted. */
 export async function readAnswerSourcesStatus(): Promise<AnswerSourcesStatus> {
-  const [bank, ai, settings, preferences] = await Promise.all([readQuestionBankStatus(), readApiStatus(), readStoredSettings(), readAnswerPreferences()]);
+  const [bank, ai, settings, preferences, cacheCount] = await Promise.all([
+    readQuestionBankStatus(),
+    readApiStatus(),
+    readStoredSettings(),
+    readAnswerPreferences(),
+    countSessionCache().catch(() => 0),
+  ]);
   return {
     selection: preferences.source,
     autoSaveBlanks: preferences.autoSaveBlanks,
     autoNextQuestion: preferences.autoNextQuestion,
+    sessionCache: preferences.sessionCache,
+    sessionCacheCount: cacheCount,
     bank: { configured: bank.configured, authorized: bank.authorized },
     ai: {
       configured: ai.configured,
@@ -106,6 +116,14 @@ export const answerSourceRoutes: BackgroundRoutes = {
   'toolbox:question-answer:auto-next-question': { access: 'top-page', platforms: ['chaoxing'], handle: async message => {
     if (typeof message.enabled !== 'boolean') throw new Error('单题模式自动下一题设置无效。');
     await updatePreferences({ autoNextQuestion: message.enabled });
+  } },
+  'toolbox:question-answer:session-cache': { access: 'top-page', platforms: ['chaoxing', 'zjooc'], handle: async message => {
+    if (typeof message.enabled !== 'boolean') throw new Error('会话缓存设置无效。');
+    await updatePreferences({ sessionCache: message.enabled });
+  } },
+  'toolbox:question-answer:session-cache:clear': { access: 'top-page', platforms: ['chaoxing', 'zjooc'], handle: async () => {
+    await clearSessionCache('all');
+    void broadcastPublic({ type: 'toolbox:question-answer:session-cache-changed' }, ['chaoxing', 'zjooc']);
   } },
   'toolbox:question-answer:auto-next:arm': { access: 'top-page', platforms: ['chaoxing'], handle: async (message, sender) => {
     const tabId = sender.tab?.id;
@@ -148,6 +166,9 @@ export function subscribeStoredAnswerSource(): void {
     }
     if (oldPrefs.autoNextQuestion !== newPrefs.autoNextQuestion) {
       void broadcastPublic({ type: 'toolbox:question-answer:auto-next-question-changed' }, ['chaoxing']);
+    }
+    if (oldPrefs.sessionCache !== newPrefs.sessionCache) {
+      void broadcastPublic({ type: 'toolbox:question-answer:session-cache-changed' }, ['chaoxing', 'zjooc']);
     }
   });
   chrome.tabs.onRemoved.addListener(tabId => {

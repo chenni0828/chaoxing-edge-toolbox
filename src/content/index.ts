@@ -24,8 +24,8 @@ import { createZjoocStudyController } from '../features/zjooc-study/controller';
 import { createZjoocStudyClient } from '../features/zjooc-study/client';
 import type { ZjoocStudyController } from '../features/zjooc-study/types';
 import {
-  armAutoNextRun, clearAutoNextRun, createQuestionAnswerClient, generateQuestionAnswer, getAnswerSourcesStatus,
-  peekAutoNextRun, reviewQuestionAnswers, saveAnswerSource, setAutoNextQuestion, setBlankAutoSave, subscribeAnswerSource,
+  armAutoNextRun, clearAutoNextRun, clearSessionCache, createQuestionAnswerClient, generateQuestionAnswer, getAnswerSourcesStatus,
+  peekAutoNextRun, reviewQuestionAnswers, saveAnswerSource, setAutoNextQuestion, setBlankAutoSave, setSessionCache, subscribeAnswerSource,
 } from '../features/question-answer/client';
 import { createQuestionAnswerController, type ChapterAnswerController } from '../features/question-answer/controller';
 import { canPreviewQuestions } from '../features/question-answer/permissions';
@@ -103,6 +103,8 @@ function install(): void {
         saveSource: saveAnswerSource,
         setBlankAutoSave,
         setAutoNextQuestion: platform.id === 'chaoxing' ? setAutoNextQuestion : undefined,
+        setSessionCache,
+        clearSessionCache,
         autoNextRun: platform.id === 'chaoxing' ? { arm: armAutoNextRun, peek: peekAutoNextRun, clear: clearAutoNextRun } : undefined,
         generate: generateQuestionAnswer,
         review: reviewQuestionAnswers,

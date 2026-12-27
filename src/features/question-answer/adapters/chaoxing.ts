@@ -317,6 +317,17 @@ export function singleQuestionNextAction(win: Window): HTMLElement | undefined {
   const fallback = Array.from(win.document.querySelectorAll<HTMLElement>('[onclick]')).filter(matcher);
   return fallback.length === 1 ? fallback[0] : undefined;
 }
+export function examFullPreviewAction(win: Window): HTMLElement | undefined {
+  const doc = win.document;
+  const disallowed = Array.from(doc.querySelectorAll('.mark_info')).some(node =>
+    visible(node) && /(?:不允许|禁止)\s*整卷预览/.test(normalizeText(node.textContent ?? '')));
+  if (disallowed || typeof (win as unknown as Record<string, unknown>).topreview !== 'function') return undefined;
+  const targets = Array.from(doc.querySelectorAll<HTMLElement>('[onclick]')).filter(element => {
+    const code = (element.getAttribute('onclick') ?? '').trim();
+    return /^(?:return\s+)?(?:window\.)?topreview\(\s*\)\s*;?$/.test(code) && visible(element) && !disabled(element);
+  });
+  return targets.length === 1 ? targets[0] : undefined;
+}
 
 /** The observed form1 chapter template declares both paper and per-type counts. */
 function chapterFormCensus(doc: Document, entries: QuestionEntry[]): boolean {
@@ -441,6 +452,7 @@ export function inspectQuestionPage(win: Window): PageInspection {
       examKey: `exam:${signature(JSON.stringify(examKeySource))}`,
       index,
       hasNext: Boolean(singleQuestionNextAction(win)),
+      ...(examFullPreviewAction(win) ? { canFullPreview: true } : {}),
     };
   }
   const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && entries.length > 0;

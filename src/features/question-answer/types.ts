@@ -8,6 +8,8 @@ export interface AnswerSourcesStatus {
   selection: AnswerSourceMode | null;
   autoSaveBlanks?: boolean;
   autoNextQuestion?: boolean;
+  sessionCache?: boolean;
+  sessionCacheCount?: number;
   bank: { configured: boolean; authorized: boolean };
   ai: { configured: boolean; authorized: boolean; enabled: boolean; supportsImages?: boolean };
 }
@@ -42,7 +44,7 @@ export interface AnswerControlSnapshot {
   ready: boolean; version: string; hasContent: boolean; complete: boolean; answer: ApplicableAnswer; error?: string;
   hasRichContent?: boolean;
 }
-export interface SingleQuestionPagination { examKey: string; index: string; hasNext: boolean }
+export interface SingleQuestionPagination { examKey: string; index: string; hasNext: boolean; canFullPreview?: boolean }
 export interface QuestionPageSnapshot {
   documentKey: string; scopeKey: string; scene: 'chapter-test' | 'homework' | 'exam' | 'zjooc-test' | 'unsupported';
   questions: QuestionSnapshot[]; complete: boolean; allLoaded: boolean; canSave: boolean; canSubmit: boolean; reason?: string;
@@ -66,6 +68,7 @@ export interface QuestionIdentity { documentKey: string; scopeKey: string; key: 
 export type AnswerPageCommand =
   | { action: 'inspect' }
   | ({ action: 'read' } & QuestionIdentity)
+  | ({ action: 'scroll' } & QuestionIdentity)
   | ({ action: 'images'; force?: boolean } & QuestionIdentity)
   | ({ action: 'write'; expectedVersion: string; answer: ApplicableAnswer; replace: boolean; force?: boolean; autoSaveBlanks?: boolean } & QuestionIdentity)
   | { action: 'next-question'; documentKey: string; scopeKey: string }
@@ -117,6 +120,8 @@ export interface QuestionAnswerController {
   start(): void; stop(options?: { preserveAutoNext?: boolean }): void; retry(id: string, replace?: boolean): void; setSource(source: AnswerSourceMode): void;
   setAutoSaveBlanks(enabled: boolean): void;
   setAutoNextQuestion?(enabled: boolean): void;
+  setSessionCache?(enabled: boolean): void;
+  clearSessionCache?(): void;
   refreshSources(): void; settingsChanged(): void; dispose(): void;
   preview?(): void; selectQuestion?(id: string): void; followProgress?(): void;
   reviewAnswers?(): void;

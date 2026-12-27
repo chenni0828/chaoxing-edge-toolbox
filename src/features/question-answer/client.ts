@@ -15,6 +15,8 @@ export const getAnswerSourcesStatus = (): Promise<AnswerSourcesStatus> => reques
 export const saveAnswerSource = (source: AnswerSourceMode): Promise<void> => requestExtension('toolbox:question-answer:select-source', { source });
 export const setBlankAutoSave = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:auto-save-blanks', { enabled });
 export const setAutoNextQuestion = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:auto-next-question', { enabled });
+export const setSessionCache = (enabled: boolean): Promise<void> => requestExtension('toolbox:question-answer:session-cache', { enabled });
+export const clearSessionCache = (): Promise<void> => requestExtension('toolbox:question-answer:session-cache:clear');
 export const armAutoNextRun = (examKey: string, fromIndex: string): Promise<void> => requestExtension('toolbox:question-answer:auto-next:arm', { examKey, fromIndex });
 export const peekAutoNextRun = (): Promise<{ examKey: string; fromIndex: string } | null> => requestExtension('toolbox:question-answer:auto-next:peek');
 export const clearAutoNextRun = (): Promise<void> => requestExtension('toolbox:question-answer:auto-next:clear');
@@ -24,7 +26,8 @@ export function subscribeAnswerSource(listener: () => void, onBlankSettingChange
     if (sender.id !== chrome.runtime.id) return;
     if (message?.type === 'toolbox:question-answer:source-changed') listener();
     else if (message?.type === 'toolbox:question-answer:auto-save-blanks-changed'
-      || message?.type === 'toolbox:question-answer:auto-next-question-changed') onBlankSettingChanged();
+      || message?.type === 'toolbox:question-answer:auto-next-question-changed'
+      || message?.type === 'toolbox:question-answer:session-cache-changed') onBlankSettingChanged();
   };
   chrome.runtime.onMessage.addListener(onMessage);
   return () => chrome.runtime.onMessage.removeListener(onMessage);
@@ -104,7 +107,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
         const command = value.command;
         const clearsWatch = command.action === 'finish-feedback' && command.phase === 'clear';
         if (!clearsWatch && !canUseQuestionAnswerOperation(settings, command.action)) {
-          send({ kind: 'page-result', id: value.id, result: { ok: false, error: command.action === 'inspect' || command.action === 'read'
+          send({ kind: 'page-result', id: value.id, result: { ok: false, error: command.action === 'inspect' || command.action === 'read' || command.action === 'scroll'
             ? '题目提取与批量答题均未启用，或设置尚未加载。' : '批量答题尚未启用或设置尚未加载。' } });
           return;
         }
@@ -121,8 +124,9 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
   const call = (operation: string, payload: Record<string, unknown>, signal: AbortSignal): Promise<unknown> => new Promise((resolve, reject) => {
     if (signal.aborted || disposed || suspended) { reject(cancelled()); return; }
     const id = crypto.randomUUID();
-    const abort = () => { pending.delete(id); cleanup(); cancelRemote(); reject(cancelled()); };
-    const timeout = setTimeout(() => { pending.delete(id); cleanup(); cancelRemote(); reject(new Error('答题连接超时，请重新开始。')); }, 50000);
+    const passive = (payload.command as AnswerPageCommand | undefined)?.action === 'scroll';
+    const abort = () => { pending.delete(id); cleanup(); if (!passive) cancelRemote(); reject(cancelled()); };
+    const timeout = setTimeout(() => { pending.delete(id); cleanup(); if (!passive) cancelRemote(); reject(new Error('答题连接超时，请重新开始。')); }, passive ? 4000 : 50000);
     const cleanup = () => { clearTimeout(timeout); signal.removeEventListener('abort', abort); };
     signal.addEventListener('abort', abort, { once: true });
     pending.set(id, { resolve, reject, cleanup });
@@ -141,7 +145,7 @@ export function createQuestionAnswerClient(bridge: PageBridge, getSettings: () =
     },
     page: async (target, command, signal) => {
       if (!canUseQuestionAnswerOperation(getSettings(), command.action)) {
-        throw new Error(command.action === 'inspect' || command.action === 'read' ? '请先开启题目提取或批量答题。' : '批量答题已关闭。');
+        throw new Error(command.action === 'inspect' || command.action === 'read' || command.action === 'scroll' ? '请先开启题目提取或批量答题。' : '批量答题已关闭。');
       }
       const result = await call('page', { frameId: target.frameId, documentId: target.documentId, command }, signal);
       if (!isAnswerPageResult(result)) throw new Error('答题页面返回了无效结果。');
@@ -202,8 +206,8 @@ function generationQuestion(prepared: PreparedQuestion): PreparedQuestion {
   return { ...prepared, question };
 }
 
-export function generateQuestionAnswer(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void, onStatus: (text: string) => void = () => {}, mode: AnswerGenerationMode = 'generate'): Promise<AnswerResult> {
-  return generationPortRequest(mode, { prepared: generationQuestion(prepared), source }, signal, onProgress, onStatus)
+export function generateQuestionAnswer(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, onProgress: (text: string) => void, onStatus: (text: string) => void = () => {}, mode: AnswerGenerationMode = 'generate', bypassCache = false): Promise<AnswerResult> {
+  return generationPortRequest(mode, { prepared: generationQuestion(prepared), source, ...(bypassCache ? { bypassCache: true } : {}) }, signal, onProgress, onStatus)
     .then(result => result as AnswerResult);
 }
 

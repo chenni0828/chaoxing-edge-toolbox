@@ -13,14 +13,15 @@ export function createZjoocAnswerRuntime(win: Window, isEnabled: () => boolean):
     if (signal.aborted) throw cancelled();
     if (!isEnabled()) throw new Error('请先开启批量答题。');
     if (command.action === 'finish') throw new Error('请在浙学页面手动提交。');
-    signal.addEventListener('abort', cancel, { once: true });
+    const passive = command.action === 'scroll';
+    if (!passive) signal.addEventListener('abort', cancel, { once: true });
     try {
       const result = await handleAnswerPageCommand(win, command);
       if (signal.aborted) throw cancelled();
       if (!isAnswerPageResult(result)) throw new Error('题目内容超出可处理范围。');
       if (!result.ok) throw new Error(result.error || '题目页面操作失败。');
       return result;
-    } finally { signal.removeEventListener('abort', cancel); }
+    } finally { if (!passive) signal.removeEventListener('abort', cancel); }
   }
 
   return {

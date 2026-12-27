@@ -403,6 +403,14 @@ export async function handleAnswerPageCommand(win: Window, command: AnswerPageCo
       const { entry, inspection } = locate(win, command, true);
       return { ok: true, control: readQuestionControl(win, entry, inspection.snapshot.complete) };
     }
+    if (command.action === 'scroll') {
+      const { entry } = locate(win, command, true);
+      if (typeof entry.root.scrollIntoView === 'function') {
+        const reduced = typeof win.matchMedia === 'function' && win.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        entry.root.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      }
+      return { ok: true };
+    }
     if (operations.has(win.document)) throw new Error('当前题目页面仍有操作进行中，请先停止。');
     const abort = new AbortController();
     operations.set(win.document, abort);

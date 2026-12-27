@@ -43,13 +43,14 @@ export function installQuestionAnswerBroker(): void {
     const id = crypto.randomUUID();
     const sentAt = Date.now();
     const timeout = command.action === 'finish-feedback' ? (command.phase === 'read' ? 7000 : 2000)
+      : command.action === 'scroll' ? 3000
       : command.action === 'finish' ? 45000
       : command.action === 'images' || (command.action === 'write' && command.autoSaveBlanks) ? 35000
       : command.action === 'inspect' ? 20000 : 8000;
     const timer = setTimeout(() => {
       peer.pending.delete(id);
       idle(peer);
-      if (command.action !== 'finish-feedback') {
+      if (command.action !== 'finish-feedback' && command.action !== 'scroll') {
         try { peer.port.postMessage({ kind: 'page-request', id: crypto.randomUUID(), command: { action: 'cancel' } }); } catch { /* Disconnected. */ }
       }
       reject(new Error('题目页面操作超时，已停止，请检查页面后重试。'));
@@ -131,7 +132,7 @@ export function installQuestionAnswerBroker(): void {
         const command = message.command;
         if (command.action === 'finish-feedback') throw new Error('无效的答题命令。');
         if (command.action !== 'cancel' && !canUseQuestionAnswerOperation(await readStoredSettings(), command.action)) {
-          throw new Error(command.action === 'inspect' || command.action === 'read' ? '请先开启题目提取或批量答题。' : '批量答题已关闭。');
+          throw new Error(command.action === 'inspect' || command.action === 'read' || command.action === 'scroll' ? '请先开启题目提取或批量答题。' : '批量答题已关闭。');
         }
         checkOwner();
         const target = peers.get(message.frameId as number);

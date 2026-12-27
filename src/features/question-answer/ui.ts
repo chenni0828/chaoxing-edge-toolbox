@@ -1,6 +1,7 @@
 import type { SettingsSection } from '../../platform/settings-navigation';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
-import type { WorkspaceView } from '../workspace-registry';
+import type { ShellStatus, ShellStatusTone, WorkspaceView } from '../workspace-registry';
+import { createSegmentedControl, type SegmentedControl } from '../floating-toolbox/segmented';
 import type { AnswerRow, AnswerSource, ApplicableAnswer, BlankSaveResult, QuestionAnswerController, QuestionAnswerState, QuestionKind, QuestionPageSnapshot, QuestionSnapshot } from './types';
 import { answerSourceNotice } from './source-status';
 import { formatQuestionSnapshot, formatQuestionSnapshots } from '../question-extract/snapshot';
@@ -9,12 +10,14 @@ import { createQuestionImages } from './question-images';
 import { createAnswerExchangeView } from '../answer-exchange/ui';
 import { isCompleteApplicableAnswer } from './review';
 
-interface QuestionAnswerViewDependencies {
+export interface QuestionAnswerViewDependencies {
   answer: QuestionAnswerController;
   openSettings(section?: SettingsSection): Promise<void>;
+  setShellStatus?(status: ShellStatus | undefined): void;
   title?: string;
   scene?: QuestionPageSnapshot['scene'];
   embedded?: boolean;
+  allowPasteView?: WorkspaceView;
   showRunActions?(): boolean;
   canRun?(): boolean;
 }
@@ -23,7 +26,7 @@ interface AnswerRowView {
   element: HTMLLIElement; title: HTMLElement; phase: HTMLElement; stem: HTMLElement; message: HTMLElement;
   source: HTMLElement; tags: HTMLElement; preview: HTMLDetailsElement; text: HTMLElement; content: HTMLElement; current: HTMLElement; currentBlock: HTMLElement; contentKey: string; resultMode?: string;
   review: HTMLElement; reviewHeading: HTMLElement; reviewSuggestionBlock: HTMLElement; reviewSuggestion: HTMLElement; reviewReason: HTMLElement;
-  retry: HTMLButtonElement; force: HTMLButtonElement; replace: HTMLButtonElement; confirm: HTMLElement; confirmButton: HTMLButtonElement;
+  retry: HTMLButtonElement; force: HTMLButtonElement; replace: HTMLButtonElement; copyOne: HTMLButtonElement; confirm: HTMLElement; confirmButton: HTMLButtonElement;
 }
 
 const phaseLabels: Record<QuestionAnswerState['phase'], string> = {
@@ -62,8 +65,11 @@ function createElement<K extends keyof HTMLElementTagNameMap>(tag: K, className 
   return element;
 }
 
-function button(text: string, action: string, primary = false): HTMLButtonElement {
-  const element = createElement('button', primary ? 'button primary' : 'button', text);
+function button(text: string, action: string, variant: 'default' | 'primary' | 'subtle' | 'compact' = 'default'): HTMLButtonElement {
+  const cls = variant === 'primary' ? 'button primary'
+    : variant === 'subtle' ? 'button subtle'
+      : variant === 'compact' ? 'button compact' : 'button';
+  const element = createElement('button', cls, text);
   element.type = 'button';
   element.dataset.answerAction = action;
   return element;
@@ -86,22 +92,135 @@ function formatCurrentAnswer(question: QuestionSnapshot, answer?: ApplicableAnsw
   return '未填写';
 }
 
+function phaseTone(state: QuestionAnswerState, sourcesReady: boolean): ShellStatusTone {
+  if (state.reviewing || state.running || state.phase === 'scanning') return 'active';
+  if (state.phase === 'error') return 'error';
+  if (state.phase === 'paused' || !sourcesReady) return 'warning';
+  if (state.phase === 'complete') return 'active';
+  return 'neutral';
+}
+
 /** Keep controls and keyed result rows mounted while the shared queue progresses. */
 export function createQuestionAnswerView(dependencies: QuestionAnswerViewDependencies): WorkspaceView {
   const zjoocTest = dependencies.scene === 'zjooc-test';
+  const examScene = dependencies.scene === 'exam';
+  const homeworkScene = dependencies.scene === 'homework';
+  const embedded = Boolean(dependencies.embedded);
   const listeners = new AbortController();
   const { signal } = listeners;
-  const root = createElement('section', 'feature-view question-answer-view');
+  const root = createElement('section', embedded ? 'feature-view question-answer-view is-embedded' : 'feature-view question-answer-view');
   root.setAttribute('aria-label', dependencies.title || '题库与 AI 答题');
-  const heading = createElement('div', 'answer-heading');
-  heading.hidden = Boolean(dependencies.embedded);
-  const phase = createElement('span', 'phase-badge');
-  heading.append(createElement('h3', 'section-title', dependencies.title || '题目与答案'), phase);
-  const configuration = createElement('details', 'answer-configuration');
-  const configurationSummary = createElement('summary', '', '答题设置');
-  const configurationContent = createElement('div', 'answer-configuration-content');
-  const controls = createElement('div', 'answer-source-settings');
-  const sourceLabel = createElement('label', 'answer-source-label', '答案来源');
+
+  // Hero / Compact Control Header
+  const hero = createElement('div', embedded ? 'answer-embedded-bar' : 'cx-hero');
+  const heroTop = createElement('div', 'cx-hero-top');
+  const heroCopy = createElement('div', 'cx-hero-copy');
+  const progress = createElement('p', embedded ? 'answer-progress' : 'cx-hero-title');
+  const progressSub = createElement('p', 'cx-hero-sub');
+  heroCopy.append(progress, progressSub);
+  const inspect = button('阅览题目', 'preview', 'compact');
+  heroTop.append(heroCopy, inspect);
+
+  const actions = createElement('div', embedded ? 'answer-actions' : 'cx-hero-actions');
+  const start = button('开始答题', 'start', embedded ? 'subtle' : 'primary');
+  const stop = button('暂停', 'stop');
+  const featureSettings = button('功能设置', 'feature-settings', 'compact');
+  actions.append(start, stop, featureSettings);
+  if (embedded) hero.append(heroTop, actions);
+  else hero.append(heroTop, actions);
+
+  // Source warning shortcut banner (standalone mode)
+  const sourceBanner = createElement('div', 'cx-banner');
+  sourceBanner.dataset.kind = 'warning';
+  sourceBanner.hidden = true;
+  const sourceBannerText = createElement('span');
+  const openConfigTab = createElement('button', 'text-button', '去设置');
+  openConfigTab.type = 'button';
+  sourceBanner.append(sourceBannerText, openConfigTab);
+
+  // Main runtime & completion banners
+  const message = createElement('p', 'cx-banner answer-message');
+  message.setAttribute('role', 'status');
+  message.setAttribute('aria-live', 'polite');
+  message.setAttribute('aria-atomic', 'true');
+  const completion = createElement('p', 'cx-banner answer-completion-status');
+  completion.setAttribute('role', 'status');
+
+  // Questions panel content
+  const paperStatus = createElement('div', 'cx-banner answer-paper-status');
+  const paperStatusText = createElement('span');
+  const quickAutoNext = createElement('button', 'text-button', '开启自动下一题');
+  quickAutoNext.type = 'button';
+  quickAutoNext.dataset.answerAction = 'quick-auto-next';
+  quickAutoNext.hidden = true;
+  paperStatus.append(paperStatusText, quickAutoNext);
+  const emptyPrompt = createElement('div', 'empty answer-empty');
+  const emptyText = createElement('p', '', '点击上方「阅览题目」读取当前页面已加载的题目，或直接点击「开始答题」。');
+  emptyPrompt.append(emptyText);
+  const gridHeader = createElement('div', 'answer-grid-header');
+  const gridCaption = createElement('span', 'answer-grid-caption', '点击题号可定位原页题目');
+  const gridLegend = createElement('details', 'answer-grid-legend');
+  const gridLegendSummary = createElement('summary', '', '图例');
+  gridLegendSummary.title = '查看题号颜色状态含义';
+  const gridLegendBody = createElement('div', 'answer-legend-list');
+  for (const [cls, text] of [
+    ['pending', '待处理'],
+    ['filled', '已填 / 已有'],
+    ['warning', '待核对 / 失败'],
+    ['suspect', 'AI 疑似错误'],
+    ['uncertain', 'AI 需确认'],
+  ] as const) {
+    const item = createElement('span', 'answer-legend-item');
+    const swatch = createElement('i', `answer-legend-swatch is-${cls}`);
+    swatch.setAttribute('aria-hidden', 'true');
+    item.append(swatch, createElement('span', '', text));
+    gridLegendBody.append(item);
+  }
+  gridLegend.append(gridLegendSummary, gridLegendBody);
+  gridHeader.append(gridCaption, gridLegend);
+  const grid = createElement('nav', 'answer-question-grid');
+  grid.setAttribute('aria-label', '整卷题号阅览');
+  const rows = createElement('ol', 'answer-results');
+  rows.setAttribute('aria-label', '逐题答题结果');
+  const paperFooter = createElement('div', 'answer-paper-footer');
+  const copyAll = button('复制全部题目', 'copy-all', 'compact');
+  copyAll.title = '按题号顺序复制当前已加载题目，不包含答案';
+  const follow = button('跟随进度', 'follow-progress', 'compact');
+  follow.title = '回到当前正在处理的题目，并跟随后续答题进度';
+  paperFooter.append(copyAll, follow);
+  const copyStatus = createElement('p', 'answer-copy-status');
+  copyStatus.setAttribute('role', 'status');
+  const copyFallback = createElement('textarea', 'answer-copy-fallback');
+  copyFallback.readOnly = true;
+  copyFallback.setAttribute('aria-label', '待复制的题目 Markdown');
+  copyFallback.hidden = true;
+
+  // Review section
+  const reviewCard = createElement('section', embedded ? 'cx-disclosure-body answer-review-body' : 'cx-card answer-review-card');
+  const reviewHeader = createElement('div', 'answer-review-top');
+  const reviewTitle = createElement('h4', 'cx-group-title', 'AI 整卷复检');
+  const reviewButton = button('AI 整卷复检', 'review', 'subtle');
+  reviewButton.classList.add('compact');
+  const reviewStatus = createElement('p', 'answer-review-status');
+  reviewStatus.setAttribute('role', 'status');
+  reviewStatus.setAttribute('aria-live', 'polite');
+  if (embedded) {
+    reviewCard.append(reviewStatus, reviewButton);
+  } else {
+    reviewHeader.append(reviewTitle, reviewButton);
+    reviewCard.append(reviewHeader, reviewStatus);
+  }
+
+  // Exchange view
+  const exchange = createAnswerExchangeView({
+    controller: dependencies.answer,
+    layout: embedded ? 'disclosure' : 'flat',
+  });
+
+  // Settings controls (standalone mode only)
+  const sourceCard = createElement('section', 'cx-card');
+  const sourceLabel = createElement('label', 'cx-form-stack');
+  sourceLabel.append(createElement('span', 'cx-group-title', '答案来源'));
   const source = createElement('select');
   source.setAttribute('aria-label', '答案来源');
   for (const [value, text] of [['', '请选择答题来源'], ['prefer-bank', '言溪优先，AI 补充'], ['bank', '仅言溪'], ['ai', '仅 AI']]) {
@@ -111,85 +230,106 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     source.append(option);
   }
   sourceLabel.append(source);
+  const sourceStatus = createElement('p', 'cx-banner answer-config-status');
+  sourceStatus.setAttribute('role', 'status');
+  sourceStatus.setAttribute('aria-live', 'polite');
   const settingsButtons = createElement('div', 'answer-settings-actions');
-  const blankSetting = createElement('label', 'setting-row');
+  const bankSettings = button('言溪设置', 'bank-settings', 'compact');
+  const aiSettings = button('AI 设置', 'ai-settings', 'compact');
+  const recheck = button('重新检查', 'refresh-sources', 'compact');
+  settingsButtons.append(bankSettings, aiSettings, recheck);
+  const cacheSetting = createElement('label', 'cx-form-row');
+  const cacheDescription = createElement('div');
+  const cacheHelp = createElement('p', 'description', '关闭浏览器自动清除；重试或覆盖单题时跳过缓存。');
+  const cacheToggle = createElement('input', 'switch');
+  cacheToggle.type = 'checkbox';
+  cacheToggle.setAttribute('role', 'switch');
+  cacheToggle.setAttribute('aria-label', '会话内缓存已答结果');
+  cacheDescription.append(createElement('div', 'setting-title', '会话内缓存已答结果'), cacheHelp);
+  cacheSetting.append(cacheDescription, cacheToggle);
+  const cacheActions = createElement('div', 'answer-settings-actions');
+  const clearCacheButton = button('清空本次缓存', 'clear-cache', 'compact');
+  cacheActions.append(clearCacheButton);
+  sourceCard.append(sourceLabel, sourceStatus, settingsButtons, createElement('hr', 'cx-divider'), cacheSetting, cacheActions);
+
+  const sceneRulesCard = createElement('section', 'cx-card');
+  sceneRulesCard.append(createElement('h4', 'cx-group-title', '本页规则'));
+  const blankSetting = createElement('label', 'cx-form-row');
   const blankDescription = createElement('div');
   const blankToggle = createElement('input', 'switch');
   blankToggle.type = 'checkbox';
   blankToggle.setAttribute('role', 'switch');
   blankToggle.setAttribute('aria-label', '自动保存填空题');
   blankDescription.append(createElement('div', 'setting-title', '自动保存填空题'),
-    createElement('p', 'description', '仅保存工具箱本次填入的空，需页面提供逐空保存按钮。不会交卷。'));
+    createElement('p', 'description', '仅保存本次填入的空（需页面提供逐空保存按钮），绝不交卷。'));
   blankSetting.append(blankDescription, blankToggle);
-  const autoNextSetting = createElement('label', 'setting-row');
+
+  const autoNextSetting = createElement('label', 'cx-form-row');
   const autoNextDescription = createElement('div');
   const autoNextToggle = createElement('input', 'switch');
   autoNextToggle.type = 'checkbox';
   autoNextToggle.setAttribute('role', 'switch');
   autoNextToggle.setAttribute('aria-label', '单题模式自动下一题');
   autoNextDescription.append(createElement('div', 'setting-title', '单题模式自动下一题'),
-    createElement('p', 'description', '单题考试答完后自动点击“下一题”并在跳转后继续答题；最后一题自动停止，绝不自动交卷。'));
+    createElement('p', 'description', '单题考试答完后自动点击“下一题”并继续答题；最后一题自动停止。'));
   autoNextSetting.append(autoNextDescription, autoNextToggle);
-  const bankSettings = button('言溪设置', 'bank-settings');
-  const aiSettings = button('AI 设置', 'ai-settings');
-  settingsButtons.append(bankSettings, aiSettings);
-  controls.append(sourceLabel, settingsButtons);
-  const sourceStatus = createElement('p', 'answer-config-status');
-  sourceStatus.setAttribute('role', 'status');
-  sourceStatus.setAttribute('aria-live', 'polite');
-  const recheck = button('重新检查', 'refresh-sources');
-  settingsButtons.append(recheck);
-  const message = createElement('p', 'answer-message');
-  message.setAttribute('role', 'status');
-  message.setAttribute('aria-live', 'polite');
-  message.setAttribute('aria-atomic', 'true');
-  const progressLine = createElement('div', 'answer-progress-line');
-  const progress = createElement('p', 'answer-progress');
-  const actions = createElement('div', 'answer-actions');
-  const start = button('开始答题', 'start', true);
-  const stop = button('暂停', 'stop');
-  const featureSettings = button('功能设置', 'feature-settings');
-  const inspect = button('阅览题目', 'preview');
-  const follow = button('跟随进度', 'follow-progress');
-  follow.title = '回到当前正在处理的题目，并跟随后续答题进度';
-  actions.append(inspect, start, stop, featureSettings);
-  progressLine.append(progress, follow, actions);
-  const rows = createElement('ol', 'answer-results');
-  rows.setAttribute('aria-label', '逐题答题结果');
-  const paperStatus = createElement('p', 'answer-paper-status');
-  const grid = createElement('nav', 'answer-question-grid');
-  grid.setAttribute('aria-label', '整卷题号阅览');
-  const completion = createElement('p', 'answer-completion-status');
-  completion.setAttribute('role', 'status');
+
   const boundary = createElement('p', 'editor-hint answer-boundary', zjoocTest
     ? '支持当前已加载的单选题和判断题；已有答案默认保留。请核对后在浙学页面手动提交。'
-    : '仅处理当前已加载题目；已有答案默认保留。独立作业和考试填写后停留，章节测验按章节学习设置完成。');
-  const copyActions = createElement('div', 'answer-copy-actions');
-  const copyCurrent = button('复制本题', 'copy-question');
-  const copyAll = button('复制当前全部', 'copy-all');
-  copyCurrent.title = '复制当前阅览题目的 Markdown，保留图片链接';
-  copyAll.title = '按题号顺序复制当前已加载题目，不包含答案';
-  copyActions.append(copyCurrent, copyAll);
-  const copyStatus = createElement('p', 'answer-copy-status');
-  copyStatus.setAttribute('role', 'status');
-  const copyFallback = createElement('textarea', 'answer-copy-fallback');
-  copyFallback.readOnly = true;
-  copyFallback.setAttribute('aria-label', '待复制的题目 Markdown');
-  copyFallback.hidden = true;
-  configurationContent.append(controls, sourceStatus);
-  if (!zjoocTest && !dependencies.embedded) configurationContent.append(blankSetting, autoNextSetting);
-  if (!zjoocTest) configurationContent.append(boundary);
-  configuration.append(configurationSummary, configurationContent);
-  const exchange = createAnswerExchangeView({ controller: dependencies.answer });
-  const reviewActions = createElement('div', 'answer-review-actions');
-  const reviewButton = button('AI 整卷复检', 'review', true);
-  const reviewStatus = createElement('p', 'answer-review-status');
-  reviewStatus.setAttribute('role', 'status');
-  reviewStatus.setAttribute('aria-live', 'polite');
-  reviewActions.append(reviewButton, reviewStatus);
-  root.append(heading);
-  if (zjoocTest) root.append(boundary);
-  root.append(configuration, exchange.element, reviewActions, message, progressLine, completion, paperStatus, grid, rows, copyActions, copyStatus, copyFallback);
+    : '仅处理当前已加载题目；已有答案默认保留。独立作业与考试填写后停留，由你核对交卷。');
+
+  let segmented: SegmentedControl<'questions' | 'tools' | 'settings'> | undefined;
+  let reviewDisclosure: HTMLDetailsElement | undefined;
+
+  if (embedded) {
+    reviewDisclosure = createElement('details', 'cx-disclosure');
+    reviewDisclosure.append(createElement('summary', '', 'AI 整卷复检'), reviewCard);
+    root.append(hero, message, completion, paperStatus, emptyPrompt, gridHeader, grid, rows, paperFooter, copyStatus, copyFallback, reviewDisclosure, exchange.element);
+  } else {
+    const questionsPanel = createElement('div', 'cx-tab-panel');
+    questionsPanel.append(paperStatus, emptyPrompt, gridHeader, grid, rows, paperFooter, copyStatus, copyFallback);
+
+    const toolsPanel = createElement('div', 'cx-tab-panel');
+    toolsPanel.append(reviewCard, exchange.element);
+
+    const settingsPanel = createElement('div', 'cx-tab-panel');
+    settingsPanel.append(sourceCard);
+    const hasSceneSwitches = homeworkScene || examScene || Boolean(dependencies.allowPasteView);
+    if (hasSceneSwitches) {
+      let appended = false;
+      if (homeworkScene || examScene) {
+        sceneRulesCard.append(blankSetting);
+        appended = true;
+      }
+      if (examScene) {
+        if (appended) sceneRulesCard.append(createElement('hr', 'cx-divider'));
+        sceneRulesCard.append(autoNextSetting);
+        appended = true;
+      }
+      if (dependencies.allowPasteView) {
+        if (appended) sceneRulesCard.append(createElement('hr', 'cx-divider'));
+        sceneRulesCard.append(dependencies.allowPasteView.element);
+      }
+      settingsPanel.append(sceneRulesCard);
+    }
+    settingsPanel.append(boundary);
+
+    segmented = createSegmentedControl({
+      ariaLabel: '答题视图切换',
+      tabs: [
+        { id: 'questions', label: '题目', panel: questionsPanel },
+        { id: 'tools', label: '复检 · 导入', panel: toolsPanel },
+        { id: 'settings', label: '设置', panel: settingsPanel },
+      ],
+      initial: 'questions',
+      onChange(tab) {
+        if (tab === 'tools') exchange.refresh?.();
+        if (tab === 'settings') dependencies.answer.refreshSources();
+        render();
+      },
+    });
+    root.append(hero, sourceBanner, message, completion, segmented.element, questionsPanel, toolsPanel, settingsPanel);
+  }
 
   let settings: Settings | undefined;
   let saving = false;
@@ -201,7 +341,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   const rowViews = new Map<string, AnswerRowView>();
   const numberViews = new Map<string, HTMLButtonElement>();
   let localSelectedId = '';
-  let sourcesWereReady: boolean | undefined;
+  let lastScrolledSelectedId = '';
   let copying = false;
   let copyRevision = 0;
   let paperIdentity = '';
@@ -228,6 +368,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     copyFallback.hidden = true;
     copyFallback.value = '';
   }
+
   async function copyQuestions(all: boolean): Promise<void> {
     const row = selectedRow();
     if (!canCopy() || !row) return;
@@ -254,6 +395,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       if (!disposed && revision === copyRevision) { copying = false; render(); }
     }
   }
+
   function revision(row: AnswerRow): string {
     return JSON.stringify([row.target.frameId, row.target.documentId, row.target.documentKey, row.target.scopeKey,
       row.target.question.key, row.target.question.fingerprint, row.phase, row.text, row.message, row.currentAnswer, row.readOnly]);
@@ -273,9 +415,11 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     const answerSource = createElement('span', 'answer-result-source');
     const tags = createElement('span', 'answer-result-tags');
     metadata.append(answerSource, tags);
-    const preview = createElement('details', 'answer-result-preview');
+    const preview = createElement('details', 'cx-disclosure answer-result-preview');
+    const previewBody = createElement('div', 'cx-disclosure-body');
     const text = createElement('pre');
-    preview.append(createElement('summary', '', '生成答案'), text);
+    previewBody.append(text);
+    preview.append(createElement('summary', '', '生成答案'), previewBody);
     const currentBlock = createElement('div', 'answer-current');
     const current = createElement('pre');
     currentBlock.append(createElement('span', 'answer-answer-label', '当前页面答案'), current);
@@ -287,17 +431,20 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     const reviewReason = createElement('p', 'answer-review-reason');
     review.append(reviewHeading, reviewSuggestionBlock, reviewReason);
     const rowActions = createElement('div', 'answer-result-actions');
-    const retry = button('重试本题', 'retry');
-    const force = button('AI 强答本题', 'force');
-    const replace = button('重新生成并覆盖', 'replace');
-    rowActions.append(retry, force, replace);
+    const retry = button('重试本题', 'retry', 'compact');
+    const force = button('AI 强答本题', 'force', 'compact');
+    const replace = button('重新生成并覆盖', 'replace', 'compact');
+    const copyOne = button('复制本题', 'copy-question', 'compact');
+    copyOne.title = '复制当前阅览题目的 Markdown，保留图片链接';
+    rowActions.append(retry, force, replace, copyOne);
     const confirm = createElement('div', 'answer-replace-confirm');
     confirm.setAttribute('role', 'group');
     confirm.setAttribute('aria-label', '确认覆盖本题已有答案');
-    const confirmButton = button('确认覆盖本题', 'confirm-replace');
-    const cancelButton = button('取消', 'cancel-replace');
+    const confirmButton = button('确认覆盖本题', 'confirm-replace', 'compact');
+    const cancelButton = button('取消', 'cancel-replace', 'compact');
     confirm.append(createElement('p', '', '将重新获取答案并覆盖本题已有内容。'), confirmButton, cancelButton);
     element.append(header, stem, content, currentBlock, review, rowMessage, metadata, preview, rowActions, confirm);
+
     retry.addEventListener('click', () => {
       const row = currentRow(id);
       if (!canAnswer() || !row || row.readOnly) return;
@@ -319,6 +466,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       render();
       confirmButton.focus();
     }, { signal });
+    copyOne.addEventListener('click', () => { void copyQuestions(false); }, { signal });
     cancelButton.addEventListener('click', () => { clearConfirmation(); render(); replace.focus(); }, { signal });
     confirmButton.addEventListener('click', () => {
       const row = currentRow(id);
@@ -328,10 +476,11 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       dependencies.answer.retry(id, true);
       render();
     }, { signal });
+
     return {
       element, title, phase: rowPhase, stem, message: rowMessage, source: answerSource, tags, preview, text, content,
       current, currentBlock, contentKey: '', review, reviewHeading, reviewSuggestionBlock, reviewSuggestion, reviewReason,
-      retry, force, replace, confirm, confirmButton,
+      retry, force, replace, copyOne, confirm, confirmButton,
     };
   }
 
@@ -373,12 +522,14 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       if (!currentIds.has(id)) { number.remove(); numberViews.delete(id); }
     }
     const selectedId = selectedRow()?.id;
+    const extractionEnabled = canExtract();
+    const copyAllowed = canCopy();
     let previous: HTMLElement | null = null;
     let previousNumber: HTMLElement | null = null;
     for (const row of state.rows) {
       let number = numberViews.get(row.id);
       if (!number) {
-        number = button(row.target.question.number, 'select-question');
+        number = button(row.target.question.number, 'select-question', 'compact');
         number.dataset.answerQuestion = row.id;
         number.addEventListener('click', () => {
           localSelectedId = row.id;
@@ -402,6 +553,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       number.setAttribute('aria-pressed', String(row.id === selectedId));
       number.setAttribute('aria-label', `第 ${row.target.question.number} 题，${rowLabel}${reviewLabel ? `，${reviewLabel}` : ''}`);
       number.title = `第 ${row.target.question.number} 题 · ${rowLabel}${reviewLabel ? ` · ${reviewLabel}` : ''}`;
+
       let view = rowViews.get(row.id);
       if (!view) { view = createRow(row.id); rowViews.set(row.id, view); }
       const before: Element | null = previous ? previous.nextElementSibling : rows.firstElementChild;
@@ -471,8 +623,19 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       }
       view.replace.hidden = !settings || !isFeatureEnabled(settings, 'question-answer') || Boolean(row.readOnly) || !['existing', 'filled', 'needs-review'].includes(row.phase);
       view.replace.disabled = !canAnswer();
+      view.copyOne.hidden = !extractionEnabled;
+      view.copyOne.disabled = !copyAllowed;
       view.confirm.hidden = confirmingId !== row.id;
       view.confirmButton.disabled = !canAnswer();
+    }
+    if (selectedId && selectedId !== lastScrolledSelectedId && !grid.hidden) {
+      lastScrolledSelectedId = selectedId;
+      const activeNumber = numberViews.get(selectedId);
+      if (activeNumber && typeof activeNumber.scrollIntoView === 'function') {
+        activeNumber.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (!selectedId) {
+      lastScrolledSelectedId = '';
     }
   }
 
@@ -485,72 +648,114 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
       row.target.scopeKey, row.target.question.fingerprint]));
     if (identity !== paperIdentity || state.previewStale || !extractionEnabled) { paperIdentity = identity; clearCopy(); }
     if (!enabled || saving || state.running) clearConfirmation();
-    phase.textContent = state.reviewing ? '复检中' : phaseLabels[state.phase];
-    phase.dataset.phase = state.reviewing ? 'running' : state.phase;
+
+    const notice = answerSourceNotice(state);
+    const sourcesReady = Boolean(notice.first);
+    const modeLabel = state.source === 'ai' ? '仅 AI' : state.source === 'bank' ? '仅言溪' : state.source === 'prefer-bank' ? '言溪优先' : '未选来源';
+
+    if (!embedded) {
+      dependencies.setShellStatus?.({
+        badge: state.reviewing ? '复检中' : phaseLabels[state.phase],
+        tone: !enabled ? 'warning' : phaseTone(state, sourcesReady),
+        detail: !enabled ? '答题功能已关闭' : sourcesReady ? `来源：${modeLabel}` : '需配置答题来源',
+        running: state.running || Boolean(state.reviewing),
+      });
+    }
+
     if (source.value !== (state.source ?? '')) source.value = state.source ?? '';
     source.disabled = !enabled || saving || state.running || Boolean(state.sourceSaving);
     if (!state.sourceSaving && state.sources) {
       blankToggle.checked = state.sources.autoSaveBlanks === true;
       autoNextToggle.checked = state.sources.autoNextQuestion === true;
+      cacheToggle.checked = state.sources.sessionCache !== false;
     }
     blankToggle.disabled = source.disabled || !state.sources || Boolean(state.sourcesError);
     autoNextToggle.disabled = blankToggle.disabled || !dependencies.answer.setAutoNextQuestion;
-    const notice = answerSourceNotice(state);
-    const sourcesReady = Boolean(notice.first);
-    configuration.hidden = !enabled;
-    if (!state.sourceSaving) {
-      if (!sourcesReady) configuration.open = true;
-      else if (!sourcesWereReady) configuration.open = false;
-      sourcesWereReady = sourcesReady;
-    }
-    const modeLabel = state.source === 'ai' ? '仅 AI' : state.source === 'bank' ? '仅言溪' : state.source === 'prefer-bank' ? '言溪优先' : '请选择来源';
-    configurationSummary.textContent = `答题设置 · ${modeLabel}`;
+    cacheToggle.disabled = blankToggle.disabled || !dependencies.answer.setSessionCache;
+    const cacheCount = state.sources?.sessionCacheCount ?? 0;
+    cacheHelp.textContent = cacheCount > 0
+      ? `当前已缓存 ${cacheCount} 题（关闭浏览器自动清除；重试或覆盖会重新请求）。`
+      : '同卷刷新或重跑直接复用，关闭浏览器自动清除；重试或覆盖会重新请求。';
+    clearCacheButton.hidden = !dependencies.answer.clearSessionCache || cacheCount === 0;
+    clearCacheButton.disabled = blankToggle.disabled || cacheCount === 0;
+    cacheActions.hidden = clearCacheButton.hidden;
+
     sourceStatus.textContent = notice.message;
-    sourceStatus.dataset.kind = notice.first ? 'info' : 'warning';
-    sourceStatus.hidden = !enabled || Boolean(notice.first);
+    sourceStatus.dataset.kind = sourcesReady ? 'success' : 'warning';
+    sourceStatus.hidden = !enabled;
     recheck.hidden = !state.sourcesError;
     recheck.disabled = state.running;
-    const disabledMessage = zjoocTest ? '请在功能设置中启用“题库与 AI 答题”。' : '题目提取与答题功能均已关闭，请在功能设置中启用。';
-    message.textContent = localError || (!settings ? '正在读取工具箱设置…' : !settings.enabled ? '工具箱已暂停，请先启用工具箱。'
-      : !previewEnabled ? disabledMessage : state.message);
+
+    sourceBannerText.textContent = notice.message;
+    sourceBanner.hidden = embedded || !enabled || sourcesReady || segmented?.active() === 'settings';
+
+    const disabledMessage = zjoocTest ? '请在功能设置中启用「题库与 AI 答题」。' : '题目提取与答题功能均已关闭，请在功能设置中启用。';
+    const rawMessage = localError || (!settings ? '' : !settings.enabled ? '' : !previewEnabled ? disabledMessage : state.message);
+    message.textContent = rawMessage;
     message.dataset.kind = localError || state.phase === 'error' ? 'error' : 'info';
-    message.hidden = !localError && previewEnabled && state.phase !== 'error' && Boolean(state.rows.length) && !state.previewStale
-      && isRoutineMessage(state.message);
+    message.hidden = !rawMessage || (!localError && previewEnabled && state.phase !== 'error' && Boolean(state.rows.length) && !state.previewStale
+      && isRoutineMessage(state.message));
+
     const filled = state.rows.filter(row => row.phase === 'filled').length;
     const processed = state.rows.filter(row => row.phase !== 'pending' && row.phase !== 'querying').length;
-    progress.textContent = state.rows.length ? enabled ? `已处理 ${processed} / ${state.rows.length} 题 · 已填入 ${filled} 题` : `已读取 ${state.rows.length} 题 · 仅阅览`
-      : '阅览当前已加载题目';
+    if (state.rows.length) {
+      progress.textContent = enabled ? `已处理 ${processed} / ${state.rows.length} 题` : `已读取 ${state.rows.length} 题（仅阅览）`;
+      progressSub.textContent = enabled ? `已填入 ${filled} 题 · 来源：${modeLabel}` : '答题功能已关闭，可预览与复制题目';
+    } else {
+      progress.textContent = embedded ? '等待读取章节测验' : '尚未读取页面题目';
+      progressSub.textContent = enabled ? `当前来源：${modeLabel}` : '请先在功能设置开启答题或提取';
+    }
+    progressSub.hidden = embedded || !progressSub.textContent;
+
     follow.hidden = !dependencies.answer.followProgress || state.followProgress !== false || !state.activeId;
     follow.disabled = Boolean(state.previewStale);
-    inspect.textContent = state.previewing ? '正在读取…' : state.rows.length ? '刷新阅览' : '阅览题目';
+    inspect.textContent = state.previewing ? '读取中…' : state.rows.length ? '刷新阅览' : '阅览题目';
     inspect.disabled = state.running || Boolean(state.previewing) || saving || !previewEnabled;
     inspect.hidden = !dependencies.answer.preview;
-    const inspectHost = state.rows.length && enabled ? settingsButtons : actions;
-    if (inspect.parentElement !== inspectHost) inspectHost.prepend(inspect);
+
     const paper = state.papers?.length === 1 ? state.papers[0] : undefined;
-    // 章节测验叫「保存」，独立作业/考试叫「暂时保存」；提示文案跟页面按钮对齐。
     const saveLabel = paper?.scene === 'chapter-test' ? '保存' : '暂时保存';
     const allLoaded = state.papers?.length && state.papers.every(item => item.allLoaded);
     const reloadHint = zjoocTest ? '请等题目加载完成后刷新阅览。' : `请先在页面点「${saveLabel}」再刷新阅览。`;
+    const isSingleQuestionExam = Boolean(paper?.pagination);
+    const canQuickEnableAutoNext = Boolean(!embedded && examScene && enabled && paper?.pagination?.hasNext
+      && state.sources && state.sources.autoNextQuestion !== true && !state.sourcesError
+      && dependencies.answer.setAutoNextQuestion);
     const singleQuestionHint = paper?.pagination
       ? paper.pagination.hasNext
-        ? '单题考试模式：当前页仅显示 1 题；答完可自动点击“下一题”（需在答题设置中开启）。'
-        : '单题考试模式：当前已是最后一题，请核对答案后手动交卷。'
+        ? paper.pagination.canFullPreview
+          ? state.sources?.autoNextQuestion === true
+            ? '单题考试模式（已开启自动下一题）；本场考试支持整卷预览，如需整卷复检可在页面点「整卷预览」。'
+            : '本场考试支持整卷预览：可在页面点「整卷预览」以一次性阅览全部题目并使用复检，或开启单题自动下一题。'
+          : state.sources?.autoNextQuestion === true
+            ? '单题考试模式：已开启自动下一题，答完后自动翻页；最后一题自动停止。'
+            : '单题考试模式：当前页显示 1 题，可开启答完自动下一题。'
+        : paper.pagination.canFullPreview
+          ? '单题考试模式：当前已是最后一题；如需整卷复检可在页面点「整卷预览」，核对后手动交卷。'
+          : '单题考试模式：当前已是最后一题，请核对答案后手动交卷。'
       : undefined;
     paperStatus.hidden = !state.rows.length || Boolean(allLoaded && !state.previewStale);
-    paperStatus.textContent = state.previewStale ? `上次阅览（页面已更换）· ${state.rows.length} 题，请刷新阅览`
+    paperStatusText.textContent = state.previewStale ? `页面已更换（上次读取 ${state.rows.length} 题），请点击刷新阅览。`
       : singleQuestionHint ?? (zjoocTest ? `仅阅览已加载题目；尚未核实整卷题量。${reloadHint}` : `仅阅览已加载题目；整卷复检前${reloadHint}`);
     paperStatus.dataset.kind = state.previewStale ? 'warning' : 'info';
+    quickAutoNext.hidden = Boolean(state.previewStale) || !canQuickEnableAutoNext;
+    quickAutoNext.disabled = !canAct();
+
     const completionLabels = { saving: '正在暂时保存…', submitting: '正在提交…', saved: '已暂时保存 · 待提交', submitted: '平台已确认提交成功', unconfirmed: '尚未确认保存或提交成功，请检查页面提示' };
     completion.hidden = !state.completion;
     completion.textContent = state.completion ? completionLabels[state.completion] : '';
-    completion.dataset.kind = state.completion === 'unconfirmed' ? 'warning' : 'info';
+    completion.dataset.kind = state.completion === 'unconfirmed' ? 'warning' : 'success';
+
     const showRunActions = dependencies.showRunActions?.() ?? true;
+    const needsConfigCta = !embedded && enabled && !sourcesReady && !state.running && !state.sourceSaving;
     start.hidden = !enabled || state.running || !showRunActions;
-    start.disabled = !canAnswer();
-    start.textContent = dependencies.embedded ? '仅本次答题' : state.phase === 'paused' ? '继续答题' : state.phase === 'complete' ? '重新识别题目' : '开始答题';
-    stop.hidden = !enabled || Boolean(dependencies.embedded) || !state.running || !showRunActions;
+    start.disabled = needsConfigCta ? saving : !canAnswer();
+    start.textContent = needsConfigCta ? '先配置答题来源'
+      : embedded ? '仅本次答题' : state.phase === 'paused' ? '继续答题' : state.phase === 'complete' ? '重新识别题目' : '开始答题';
+    stop.hidden = !enabled || embedded || !state.running || !showRunActions;
     featureSettings.hidden = !settings || !settings.enabled || (enabled && state.sources?.ai.enabled !== false);
+    actions.hidden = [start, stop, featureSettings].every(btn => btn.hidden);
+
     const reviewSupported = Boolean(dependencies.answer.reviewAnswers);
     const allRowsInPaper = Boolean(paper && paper.rowIds.length === state.rows.length
       && paper.rowIds.every(id => state.rows.some(row => row.id === id)));
@@ -560,6 +765,7 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     let reviewReason = '';
     if (!reviewSupported) reviewReason = '当前版本未接入整卷复检。';
     else if (!enabled) reviewReason = '请先开启批量答题功能。';
+    else if (isSingleQuestionExam) reviewReason = '当前为单题分页考试模式，暂不支持整卷复检。';
     else if (state.reviewing) reviewReason = state.reviewProgress || '正在复检整卷…';
     else if (!state.rows.length || !state.papers?.length) reviewReason = '读取整卷后可用。';
     else if (state.previewStale) reviewReason = '题目页面已更换，请先刷新阅览。';
@@ -575,25 +781,46 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     else if (hasImages && state.sources.ai.supportsImages !== true) reviewReason = '整卷含图片题，当前模型未开启图片输入；如模型支持识图，请在「API 设置 → 高级选项与数据说明」中开启「此模型支持图片输入」。';
     else if (incomplete.length) reviewReason = `还有 ${incomplete.length} 道题未完整作答。`;
     else if (state.running || saving || state.sourceSaving) reviewReason = state.reviewing ? '正在复检整卷…' : '当前已有其他答题任务。';
-    reviewActions.hidden = !enabled || !reviewSupported;
-    reviewButton.hidden = !reviewSupported;
-    reviewButton.textContent = state.reviewing ? '停止复检' : 'AI 整卷复检';
+
+    const suspectCount = state.rows.filter(row => row.review?.status === 'suspect').length;
+    const uncertainCount = state.rows.filter(row => row.review?.status === 'uncertain').length;
+
+    if (reviewDisclosure) reviewDisclosure.hidden = !enabled || !reviewSupported;
+    else reviewCard.hidden = !enabled || !reviewSupported;
+    reviewButton.hidden = !reviewSupported || isSingleQuestionExam;
+    reviewButton.textContent = state.reviewing ? '停止复检' : '开始整卷复检';
+    reviewButton.className = state.reviewing ? 'button compact' : 'button subtle compact';
     reviewButton.disabled = !enabled || (!state.reviewing && (Boolean(reviewReason) || Boolean(state.previewing)));
     reviewButton.setAttribute('aria-busy', String(Boolean(state.reviewing)));
     reviewStatus.hidden = !reviewSupported;
     reviewStatus.textContent = state.reviewError || state.reviewProgress || reviewReason
-      || (state.rows.some(row => row.review?.status === 'suspect') ? '红色题目为 AI 发现的疑似错误。' : '')
-      || (state.rows.some(row => row.review?.status === 'uncertain') ? '橙色题目需要你人工确认。' : '')
-      || '整卷已满足复检条件。';
+      || (suspectCount ? `发现 ${suspectCount} 道疑似错误（红色题号）。` : '')
+      || (uncertainCount ? `有 ${uncertainCount} 道需人工确认（橙色题号）。` : '')
+      || '整卷已满足复检条件，复检只标记不改答案。';
     reviewStatus.dataset.kind = state.reviewError ? 'error'
-      : state.rows.some(row => row.review?.status === 'suspect') ? 'suspect'
-        : state.rows.some(row => row.review?.status === 'uncertain') ? 'uncertain'
+      : suspectCount ? 'suspect'
+        : uncertainCount ? 'uncertain'
           : reviewReason && !state.reviewing ? 'muted' : 'info';
+
+    if (segmented) {
+      segmented.setCount('questions', state.rows.length ? String(state.rows.length) : '');
+      segmented.setDot('tools', suspectCount ? 'error' : uncertainCount ? 'warning' : state.reviewing ? 'active' : '');
+      segmented.setCount('tools', suspectCount ? String(suspectCount) : uncertainCount ? String(uncertainCount) : '');
+      segmented.setDot('settings', enabled && !sourcesReady ? 'warning' : '');
+      segmented.setVisible('tools', enabled);
+      segmented.setVisible('settings', enabled || Boolean(dependencies.allowPasteView));
+    }
+
+    emptyPrompt.hidden = state.rows.length > 0 || !previewEnabled;
+    emptyText.textContent = state.previewing ? '正在读取页面题目，请稍候…'
+      : '点击上方「阅览题目」读取当前页面题目，或直接点击「开始答题」。';
     rows.hidden = state.rows.length === 0;
-    grid.hidden = state.rows.length === 0;
-    copyActions.hidden = !extractionEnabled || !state.rows.length;
-    copyCurrent.disabled = !canCopy();
+    // Hide single-tile question grid on paginated single-question exam pages.
+    grid.hidden = state.rows.length === 0 || (isSingleQuestionExam && state.rows.length <= 1);
+    gridHeader.hidden = grid.hidden;
+    copyAll.hidden = !extractionEnabled || !state.rows.length || (isSingleQuestionExam && state.rows.length <= 1);
     copyAll.disabled = !canCopy();
+    paperFooter.hidden = copyAll.hidden && follow.hidden;
     copyStatus.hidden = !copyStatus.textContent;
     renderRows();
   }
@@ -602,7 +829,18 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     try { await dependencies.openSettings(section); }
     catch { if (!disposed) { localError = '无法打开设置，请从扩展菜单进入设置页。'; render(); } }
   }
+
+  openConfigTab.addEventListener('click', () => { segmented?.select('settings', true); render(); }, { signal });
+  quickAutoNext.addEventListener('click', () => {
+    if (quickAutoNext.disabled || !canAct()) return;
+    dependencies.answer.setAutoNextQuestion?.(true);
+  }, { signal });
   start.addEventListener('click', () => {
+    if (!embedded && !answerSourceNotice(state).first) {
+      segmented?.select('settings', true);
+      render();
+      return;
+    }
     if (!canAnswer()) return;
     clearConfirmation(); localError = ''; dependencies.answer.start();
   }, { signal });
@@ -615,6 +853,14 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     if (autoNextToggle.disabled || !canAct()) return;
     dependencies.answer.setAutoNextQuestion?.(autoNextToggle.checked);
   }, { signal });
+  cacheToggle.addEventListener('change', () => {
+    if (cacheToggle.disabled || !canAct()) return;
+    dependencies.answer.setSessionCache?.(cacheToggle.checked);
+  }, { signal });
+  clearCacheButton.addEventListener('click', () => {
+    if (clearCacheButton.disabled || !canAct()) return;
+    dependencies.answer.clearSessionCache?.();
+  }, { signal });
   source.addEventListener('change', () => {
     if (!canAct()) return;
     clearConfirmation();
@@ -625,7 +871,6 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
   featureSettings.addEventListener('click', () => { void openSettings('features'); }, { signal });
   recheck.addEventListener('click', () => dependencies.answer.refreshSources(), { signal });
   inspect.addEventListener('click', () => { if (!inspect.disabled) dependencies.answer.preview?.(); }, { signal });
-  copyCurrent.addEventListener('click', () => { void copyQuestions(false); }, { signal });
   copyAll.addEventListener('click', () => { void copyQuestions(true); }, { signal });
   follow.addEventListener('click', () => { clearConfirmation(); dependencies.answer.followProgress?.(); }, { signal });
   reviewButton.addEventListener('click', () => {
@@ -635,12 +880,42 @@ export function createQuestionAnswerView(dependencies: QuestionAnswerViewDepende
     localError = '';
     dependencies.answer.reviewAnswers?.();
   }, { signal });
+
   const unsubscribe = dependencies.answer.subscribe(value => { state = value; localError = ''; render(); });
   render();
   return {
     element: root,
-    update(value, pending) { settings = value; saving = pending; exchange.update(value, pending); render(); },
-    refresh() { state = dependencies.answer.getState(); dependencies.answer.refreshSources(); dependencies.answer.preview?.(); render(); },
-    dispose() { disposed = true; clearCopy(); unsubscribe(); listeners.abort(); exchange.dispose(); rowViews.clear(); numberViews.clear(); root.remove(); },
+    update(value, pending) {
+      settings = value;
+      saving = pending;
+      exchange.update(value, pending);
+      dependencies.allowPasteView?.update(value, pending);
+      render();
+    },
+    refresh() {
+      state = dependencies.answer.getState();
+      dependencies.answer.refreshSources();
+      dependencies.answer.preview?.();
+      exchange.refresh?.();
+      render();
+    },
+    activateSection(section) {
+      if (section === 'questions' || section === 'tools' || section === 'settings') {
+        segmented?.select(section);
+        render();
+      }
+    },
+    dispose() {
+      disposed = true;
+      clearCopy();
+      unsubscribe();
+      listeners.abort();
+      segmented?.dispose();
+      exchange.dispose();
+      dependencies.allowPasteView?.dispose();
+      rowViews.clear();
+      numberViews.clear();
+      root.remove();
+    },
   };
 }

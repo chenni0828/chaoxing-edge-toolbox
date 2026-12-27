@@ -20,12 +20,14 @@ interface Dependencies {
   saveSource(source: AnswerSourceMode): Promise<void>;
   setBlankAutoSave(enabled: boolean): Promise<void>;
   setAutoNextQuestion?(enabled: boolean): Promise<void>;
+  setSessionCache?(enabled: boolean): Promise<void>;
+  clearSessionCache?(): Promise<void>;
   autoNextRun?: {
     arm(examKey: string, fromIndex: string): Promise<void>;
     peek(): Promise<{ examKey: string; fromIndex: string } | null>;
     clear(): Promise<void>;
   };
-  generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void, mode?: AnswerGenerationMode): Promise<AnswerResult>;
+  generate(prepared: PreparedQuestion, source: AnswerSourceMode, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void, mode?: AnswerGenerationMode, bypassCache?: boolean): Promise<AnswerResult>;
   review?(request: QuestionReviewRequest, signal: AbortSignal, progress: (text: string) => void, status?: (text: string) => void): Promise<QuestionReviewResult>;
   waitBeforeFill?: PacingWait;
   watchInterval?: number;
@@ -309,9 +311,10 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
         bestEffort = true;
       }
     }
+    const bypassCache = Boolean(current.onlyId || current.replace);
     const request = (mode: AnswerGenerationMode) => deps.generate(input, source, current.abort.signal,
       text => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { text }); },
-      message => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { message }); }, mode);
+      message => { if (run === current && !current.abort.signal.aborted) updateRow(row.id, { message }); }, mode, bypassCache);
     const lookup = bestEffort && !current.forceAi && source !== 'ai' && sources.bank.configured
       && question.kind !== 'program' && question.stem.trim() && !input.omittedImages?.length;
     if (!bestEffort || lookup) {
@@ -893,7 +896,15 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       await execute({ abort: new AbortController(), imported, importSource: source });
       if (state.phase !== 'complete') throw new Error(state.message);
     },
-    selectQuestion(id) { if (!disposed && state.rows.some(row => row.id === id)) emit({ selectedId: id, followProgress: false }); },
+    selectQuestion(id) {
+      if (disposed) return;
+      const row = state.rows.find(item => item.id === id);
+      if (!row) return;
+      emit({ selectedId: id, followProgress: false });
+      if (!state.previewStale) {
+        void deps.runtime.page(row.target, { action: 'scroll', ...identity(row.target) }, new AbortController().signal).catch(() => undefined);
+      }
+    },
     followProgress() {
       if (disposed) return;
       emit({ followProgress: true, ...(!state.previewStale && state.rows.some(row => row.id === state.activeId) ? { selectedId: state.activeId } : {}) });
@@ -926,6 +937,20 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       if (!enabled) void deps.autoNextRun?.clear().catch(() => {});
       void deps.setAutoNextQuestion(enabled).then(() => refreshSources()).catch(() => {
         emit({ sourcesError: '单题模式自动下一题设置未能保存，请重新检查。' });
+      }).finally(() => emit({ sourceSaving: false }));
+    },
+    setSessionCache(enabled) {
+      if (run || disposed || state.sourceSaving || !state.sources || !deps.isEnabled() || !deps.setSessionCache) return;
+      emit({ sourceSaving: true });
+      void deps.setSessionCache(enabled).then(() => refreshSources()).catch(() => {
+        emit({ sourcesError: '会话缓存设置未能保存，请重新检查。' });
+      }).finally(() => emit({ sourceSaving: false }));
+    },
+    clearSessionCache() {
+      if (run || disposed || state.sourceSaving || !deps.isEnabled() || !deps.clearSessionCache) return;
+      emit({ sourceSaving: true });
+      void deps.clearSessionCache().then(() => refreshSources()).catch(() => {
+        emit({ sourcesError: '会话缓存清空失败，请重新检查。' });
       }).finally(() => emit({ sourceSaving: false }));
     },
     refreshSources() { if (!run && !disposed && !state.sourceSaving) void refreshSources(); },

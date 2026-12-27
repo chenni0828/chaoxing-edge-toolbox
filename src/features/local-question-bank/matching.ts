@@ -49,7 +49,7 @@ function optionIds(source: QuestionOption[], target: QuestionOption[], ids: stri
   return mapped.every((id): id is string => typeof id === 'string') ? mapped : undefined;
 }
 
-function remapAnswer(source: QuestionSnapshot, target: QuestionSnapshot, raw: ApplicableAnswer): ApplicableAnswer | undefined {
+export function remapAnswer(source: QuestionSnapshot, target: QuestionSnapshot, raw: ApplicableAnswer): ApplicableAnswer | undefined {
   const answer = normalizeAnswer(source, raw);
   if (!answer) return;
   let mapped: ApplicableAnswer | undefined;
