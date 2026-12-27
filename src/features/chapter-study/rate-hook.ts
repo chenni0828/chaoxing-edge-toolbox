@@ -3,7 +3,6 @@
  * 同时保留平台的进度上报与清晰度、线路切换逻辑。
  */
 type Method = (this: unknown, ...args: unknown[]) => unknown;
-interface Plugin extends Method { prototype: object }
 interface Player {
   on?: (event: string, listener: () => void) => void;
   off?: (event: string, listener: () => void) => void;
@@ -14,9 +13,7 @@ interface Player {
 }
 interface VideoJs {
   (target: unknown, options: unknown, ready: () => void): Player;
-  getPlugin(name: string): Plugin;
-  registerPlugin(name: string, plugin: Plugin): void;
-  extend(parent: Plugin, methods: { constructor: Method }): Plugin;
+  getPlugin(name: string): unknown;
   getPlayers?: () => Record<string, unknown>;
 }
 interface VideoConstructor extends Method { prototype: { constructor: Method } }
@@ -25,7 +22,7 @@ interface ExtApi {
   ClassManager?: { get(name: string): VideoConstructor | undefined };
   setCookie?: (name: string, value: unknown) => void;
 }
-interface PlayerData extends Record<string, unknown> { sendLog?: Method; videojs?: unknown; params?: unknown }
+interface PlayerData { videojs?: unknown; params?: unknown }
 interface PlayerHost {
   addEvents(events: string[]): void;
   mixins: { observable: { constructor: Method } };
@@ -44,17 +41,12 @@ export function installStudyRateHook(window: Window): StudyRateHook {
   let interval: number | undefined;
   let readyDeadline = 0;
   let note: string | undefined;
-  let dragCount = 0;
   const cleanups: Array<() => void> = [];
-  const logPatches = new Set<{ data: PlayerData; original: Method; wrapper: Method }>();
-  let restoreGlobals: (() => void) | undefined;
+  let restoreConstructor: (() => void) | undefined;
 
   const cleanListeners = (): void => {
     for (const cleanup of cleanups.splice(0).reverse()) {
       try { cleanup(); } catch { /* Old player instances can already be disposed. */ }
-    }
-    for (const patch of logPatches) {
-      if (patch.data.sendLog === patch.wrapper) patch.data.sendLog = patch.original;
     }
   };
   const stopPolling = (): void => {
@@ -65,15 +57,13 @@ export function installStudyRateHook(window: Window): StudyRateHook {
     if (!enabled || disposed || installed || !/\/ananas\/modules\/video\//.test(win.location.pathname)) return;
     const vjs = win.videojs;
     const ext = win.Ext;
-    if (!vjs || !ext || typeof vjs.getPlugin !== 'function' || typeof vjs.extend !== 'function'
-      || typeof vjs.registerPlugin !== 'function' || typeof ext.define !== 'function') return;
+    if (typeof vjs !== 'function' || !ext || typeof vjs.getPlugin !== 'function' || typeof ext.define !== 'function') return;
     const classConstructor = ext.ClassManager?.get('ans.VideoJs');
     if (!classConstructor || typeof classConstructor.prototype?.constructor !== 'function') return;
-    let originalPlugin: Plugin;
+    // Wait for the native plugin used by params2VideoOpt. Its registration belongs to the player.
     try {
-      originalPlugin = vjs.getPlugin('seekBarControl');
+      if (typeof vjs.getPlugin('seekBarControl') !== 'function') return;
     } catch { return; }
-    if (typeof originalPlugin !== 'function') return;
     const originalConstructor = classConstructor.prototype.constructor;
     const hookConstructor: Method = function(this: unknown, rawData: unknown) {
       if (!enabled || disposed) return originalConstructor.call(this, rawData);
@@ -117,45 +107,20 @@ export function installStudyRateHook(window: Window): StudyRateHook {
       } catch { /* Optional controls must not break the playback plugins. */ }
       return undefined;
     };
-    // Extend the platform's own plugin, not `plugin`: the overwritten prototype
-    // must still expose now_/sec_/sendDataLog, otherwise the platform's own
-    // event handlers throw and the progress log chain stops.
-    const replacement = vjs.extend(originalPlugin, {
-      constructor: function(this: unknown, video: unknown, rawData: unknown) {
-        const data = rawData as PlayerData;
-        if (enabled && data && typeof data.sendLog === 'function') {
-          const original = data.sendLog;
-          const wrapper: Method = function(this: unknown, ...args: unknown[]) {
-            if (!enabled || disposed || args[1] !== 'drag') return original.apply(data, args);
-            dragCount += 1;
-            if (dragCount > 100) {
-              dragCount = 0;
-              win.document.querySelector<HTMLVideoElement>('video')?.pause();
-            }
-            return undefined;
-          };
-          data.sendLog = wrapper;
-          logPatches.add({ data, original, wrapper });
-        }
-        return originalPlugin.call(this, video, data);
-      },
-    });
     try {
       const existingPlayers = vjs.getPlayers?.();
       if (existingPlayers && Object.values(existingPlayers).some(Boolean)) {
         note = '播放器已初始化，倍速兼容处理可能需要刷新页面后生效。';
       }
-      vjs.registerPlugin('seekBarControl', replacement);
       ext.define('ans.VideoJs', { override: 'ans.VideoJs', constructor: hookConstructor });
       const installedConstructor = classConstructor.prototype.constructor;
-      restoreGlobals = () => {
-        if (vjs.getPlugin('seekBarControl') === replacement) vjs.registerPlugin('seekBarControl', originalPlugin);
+      restoreConstructor = () => {
         if (classConstructor.prototype.constructor === installedConstructor) classConstructor.prototype.constructor = originalConstructor;
       };
       installed = true;
       stopPolling();
     } catch {
-      try { if (vjs.getPlugin('seekBarControl') === replacement) vjs.registerPlugin('seekBarControl', originalPlugin); } catch { /* Keep failures local to the adapter. */ }
+      if (classConstructor.prototype.constructor === hookConstructor) classConstructor.prototype.constructor = originalConstructor;
       note = '当前播放器与倍速接口不兼容，请使用页面原有倍速控件。';
     }
   };
@@ -170,9 +135,6 @@ export function installStudyRateHook(window: Window): StudyRateHook {
       enabled = nextEnabled;
       if (enabled) {
         note = undefined;
-        for (const patch of logPatches) {
-          if (patch.data.sendLog === patch.original) patch.data.sendLog = patch.wrapper;
-        }
         readyDeadline = Date.now() + 30000;
         win.document.addEventListener('readystatechange', onReady);
         win.addEventListener('load', onReady);
@@ -191,13 +153,12 @@ export function installStudyRateHook(window: Window): StudyRateHook {
         win.document.removeEventListener('readystatechange', onReady);
         win.removeEventListener('load', onReady);
         cleanListeners();
-        try { restoreGlobals?.(); } catch { /* An unloaded page may remove its plugin registry. */ }
-        restoreGlobals = undefined;
+        try { restoreConstructor?.(); } catch { /* The page may already be unloading. */ }
+        restoreConstructor = undefined;
         installed = false;
-        dragCount = 0;
       }
     },
     warning() { return note; },
-    dispose() { this.setEnabled(false); disposed = true; logPatches.clear(); },
+    dispose() { this.setEnabled(false); disposed = true; },
   };
 }
