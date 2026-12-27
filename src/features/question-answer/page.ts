@@ -19,6 +19,7 @@ function inspectQuestionPage(win: Window): PageInspection {
 function locate(win: Window, identity: QuestionIdentity, readOnly = false): { inspection: PageInspection; entry: QuestionEntry } {
   const inspection = inspectQuestionPage(win);
   if (inspection.snapshot.documentKey !== identity.documentKey || inspection.snapshot.scopeKey !== identity.scopeKey) throw new Error('试卷或页面已变化，请重新扫描。');
+  if (!readOnly && inspection.snapshot.scene === 'chapter-test' && inspection.snapshot.reason) throw new Error(inspection.snapshot.reason);
   const matching = inspection.entries.filter(entry => entry.snapshot.key === identity.key && entry.snapshot.fingerprint === identity.fingerprint);
   if (matching.length !== 1 || (!readOnly && inspection.snapshot.complete)) throw new Error('题目已变化或已经完成，未处理旧题。');
   return { inspection, entry: matching[0] };
@@ -295,6 +296,7 @@ async function finish(win: Window, command: FinishCommand, signal: AbortSignal, 
     const inspection = inspectQuestionPage(win);
     const page = inspection.snapshot;
     if (page.documentKey !== command.documentKey || page.scopeKey !== command.scopeKey || page.scene !== 'chapter-test' || page.complete) throw new Error('章节测验已变化或完成，未执行保存或提交。');
+    if (page.reason) throw new Error(page.reason);
     if (command.expected.length !== inspection.entries.length || !expected.size || expected.size !== command.expected.length) throw new Error('题目清单不一致，未执行保存或提交。');
     if (page.loadingQuestions) throw new Error('还有题目正在加载，请等待后再保存或提交。');
     for (const entry of inspection.entries) {

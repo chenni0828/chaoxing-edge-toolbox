@@ -45,15 +45,19 @@ export function isPageVisible(win: Window): boolean {
   try { return !win.frameElement || visible(win.frameElement); } catch { return true; }
 }
 export function imageAddress(image: Element): string | undefined {
-  const current = (image as HTMLImageElement).currentSrc;
-  const value = image.getAttribute('data-original') || image.getAttribute('data-src') || image.getAttribute('data-lazy-src')
-    || image.getAttribute('data-url') || current || image.getAttribute('srcset')?.split(',').at(-1)?.trim().split(/\s+/)[0] || image.getAttribute('src');
-  if (!value) return undefined;
-  if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z\d+/=]+$/i.test(value)) return value;
-  try {
-    const url = new URL(value, image.baseURI);
-    return url.protocol === 'https:' && !url.username && !url.password ? url.href : undefined;
-  } catch { return undefined; }
+  const candidates = [
+    image.getAttribute('data-original'), image.getAttribute('data-src'), image.getAttribute('data-lazy-src'), image.getAttribute('data-url'),
+    (image as HTMLImageElement).currentSrc, image.getAttribute('srcset')?.split(',').at(-1)?.trim().split(/\s+/)[0], image.getAttribute('src'),
+  ];
+  for (const value of candidates) {
+    if (!value?.trim()) continue;
+    if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z\d+/=]+$/i.test(value)) return value;
+    try {
+      const url = new URL(value, image.baseURI);
+      if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+    } catch { /* Leave later candidates available when a lazy-load attribute is malformed. */ }
+  }
+  return undefined;
 }
 
 export function disabled(element: Element): boolean {

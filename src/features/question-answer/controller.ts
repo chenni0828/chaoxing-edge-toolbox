@@ -679,6 +679,10 @@ export function createQuestionAnswerController(deps: Dependencies): ChapterAnswe
       const rows = allRows.filter(row => !scope.find(frame => frame.frameId === row.target.frameId && frame.documentId === row.target.documentId)?.snapshot.complete);
       if (!rows.length) throw new Error('没有识别到可用题目子页面。请等待内容加载；未知页面模板暂不支持。');
       if (current.onlyId && !rows.some(row => row.id === current.onlyId && row.target.question.fingerprint === previous.get(row.id)?.target.question.fingerprint)) throw new Error('目标题目已变化，请重新开始读取。');
+      const blockedChapter = scope.find(frame => frame.snapshot.scene === 'chapter-test' && frame.snapshot.reason
+        && rows.some(row => row.target.frameId === frame.frameId && row.target.documentId === frame.documentId
+          && (!current.onlyId || row.id === current.onlyId) && (!current.imported || current.imported.has(row.id))));
+      if (blockedChapter?.snapshot.reason) throw new Error(blockedChapter.snapshot.reason);
       if (current.forceAi && !scope.some(frame => frame.snapshot.scene === 'chapter-test' && rows.some(row =>
         row.id === current.onlyId && row.target.frameId === frame.frameId && row.target.documentId === frame.documentId))) {
         throw new Error('AI 强答只用于当前章节测验的题目。');

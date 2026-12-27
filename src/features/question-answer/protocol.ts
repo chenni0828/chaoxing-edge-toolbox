@@ -80,6 +80,7 @@ export function isQuestionPageSnapshot(value: unknown): value is QuestionPageSna
   return object(value) && text(value.documentKey) && text(value.scopeKey)
     && ['chapter-test', 'homework', 'exam', 'zjooc-test', 'unsupported'].includes(String(value.scene))
     && list(value.questions, isQuestionSnapshot, 300) && typeof value.complete === 'boolean' && typeof value.allLoaded === 'boolean'
+    && (value.reason === undefined || text(value.reason))
     && (value.loadingQuestions === undefined || value.loadingQuestions === true)
     && (value.pagination === undefined || (object(value.pagination) && text(value.pagination.examKey) && text(value.pagination.index) && typeof value.pagination.hasNext === 'boolean' && (value.pagination.canFullPreview === undefined || typeof value.pagination.canFullPreview === 'boolean')))
     && typeof value.canSave === 'boolean' && typeof value.canSubmit === 'boolean';

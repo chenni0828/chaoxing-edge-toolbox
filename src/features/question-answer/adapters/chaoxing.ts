@@ -174,6 +174,27 @@ function programControl(win: Window, root: HTMLElement, qid: string): ProgramCon
   };
 }
 
+function chapterQuestionIdentity(root: HTMLElement, typeNodes: HTMLInputElement[]): Pick<QuestionEntry, 'sourceId' | 'blockedReason'> {
+  const candidates: Array<string | null | undefined> = [root.getAttribute('data-question-id')];
+  const belongsToQuestion = (input: HTMLInputElement) => input.closest('.TiMu,.reading_answer,.filling_answer') === root;
+  for (const input of root.querySelectorAll<HTMLInputElement>('input[name=questionId]')) {
+    if (belongsToQuestion(input)) candidates.push(input.value);
+  }
+  for (const input of typeNodes) {
+    if (belongsToQuestion(input)) candidates.push(/^answertype(\d+)$/i.exec(input.id)?.[1], /^type(\d+)$/i.exec(input.name)?.[1]);
+  }
+  // .TiMu[data] is a question type. The outer wrapper's data must agree with its ID.
+  const wrapper = root.closest('.singleQuesId');
+  if (wrapper && wrapper.querySelectorAll('.TiMu').length === 1) {
+    const wrapperId = /^question(\d+)$/.exec(wrapper.id)?.[1];
+    const declaredId = wrapper.getAttribute('data')?.trim();
+    if (wrapperId && declaredId) candidates.push(wrapperId, declaredId);
+  }
+  const ids = [...new Set(candidates.map(id => id?.trim()).filter((id): id is string => Boolean(id)))];
+  if (ids.length === 1) return { sourceId: ids[0] };
+  return { sourceId: '', blockedReason: ids.length ? '题目标识相互冲突。' : '题目缺少稳定标识。' };
+}
+
 function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolean): QuestionEntry {
   const images: string[] = [];
   const reads: TextReads = new Map();
@@ -202,10 +223,12 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
     const columns = root.querySelectorAll('.firstUlList,.secondUlList,.line_wid_half.fl,.line_wid_half.fr');
     stem += Array.from(columns, node => `\n${questionText(node, images, false, reads)}`).join('');
   }
-  const sourceId = root.getAttribute('data-question-id') || root.getAttribute('data')
+  const chapterIdentity = chapter ? chapterQuestionIdentity(root, typeNodes) : undefined;
+  const blockedReason = chapterIdentity?.blockedReason;
+  const sourceId = chapterIdentity?.sourceId ?? (root.getAttribute('data-question-id') || root.getAttribute('data')
     || root.querySelector<HTMLInputElement>('input[name=questionId]')?.value
-    || typeNodes[0]?.id.replace(/^answertype/, '') || typeNodes[0]?.name.replace(/^type/, '') || root.id;
-  const program = kind === 'program' ? programControl(win, root, sourceId) : undefined;
+    || typeNodes[0]?.id.replace(/^answertype/, '') || typeNodes[0]?.name.replace(/^type/, '') || root.id);
+  const program = kind === 'program' && !blockedReason ? programControl(win, root, sourceId) : undefined;
   const choiceNodes = chapter ? Array.from(root.querySelectorAll<HTMLElement>('ul li .after,ul li label:not(.before)'))
     : examChoiceBodies(root);
   const isChoice = ['single', 'multiple', 'judgement'].includes(kind);
@@ -243,7 +266,8 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
   if (kind === 'line' && (!matches.length || matches.some(item => !item.options.length || item.options.some(option => !option.value)))) reason = '连线控件结构不完整。';
   if (['fill', 'reader'].includes(kind) && (!children.length || children.some(child => child.choices.length < 2))) reason = '阅读／完形子题结构不完整。';
   if (images.length > 16 || JSON.stringify([stem, choices.map(choice => choice.option), matches.map(field => field.options.map(option => option.option)), children.map(child => [child.stem, child.choices.map(choice => choice.option)])]).includes('[图片地址不可用]')) reason = '题目图片过多或包含不可用地址。';
-  const snapshot: QuestionSnapshot = { key: `question:${signature(sourceId || `missing-${index}`)}`, fingerprint: '', number, kind, stem,
+  if (blockedReason) reason = blockedReason;
+  const snapshot: QuestionSnapshot = { key: blockedReason ? `unidentified-question:${index}` : `question:${signature(sourceId || `missing-${index}`)}`, fingerprint: '', number, kind, stem,
     options: choices.map(item => item.option), fields: kind === 'line' ? matches.map(item => ({ id: item.id, options: item.options.map(option => option.option) })) : texts.map(item => ({ id: item.id })),
     children: children.map(child => ({ id: child.id, stem: child.stem, options: child.choices.map(item => item.option) })), images,
     ...(program ? { program: { language: program.language } } : {}),
@@ -280,7 +304,7 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
   if (imagePayloadInvalid || textPayloadInvalid) {
     snapshot.supported = false;
     delete snapshot.forceWritable;
-    snapshot.reason = '题目内容或图片超过处理上限，请手动处理。';
+    snapshot.reason = blockedReason || '题目内容或图片超过处理上限，请手动处理。';
     if (imagePayloadInvalid) snapshot.images = [];
     snapshot.stem = snapshot.stem.slice(0, 32000);
     const shorten = (option: QuestionOption) => { option.text = option.text.slice(0, 16000); };
@@ -290,7 +314,8 @@ function entryFor(win: Window, root: HTMLElement, index: number, chapter: boolea
   }
   // Several unrelated text question types use 'completion'. Only type 2 is a blank.
   const isBlank = !chapter && kind === 'completion' && codes[0] === '2';
-  return { root, snapshot, sourceId, choices, texts, matches, children, isBlank, ...(program ? { program } : {}) };
+  return { root, snapshot, sourceId, choices, texts, matches, children, isBlank,
+    ...(program ? { program } : {}), ...(blockedReason ? { blockedReason } : {}) };
 }
 
 export function pageComplete(doc: Document): boolean {
@@ -414,11 +439,21 @@ export function inspectQuestionPage(win: Window): PageInspection {
   const roots = scene === 'unsupported' ? [] : Array.from(doc.querySelectorAll<HTMLElement>(chapter ? '.TiMu' : '.questionLi'))
     .filter(root => visible(root) && !root.closest('[data-cx-toolbox],#cx-toolbox-root') && !root.parentElement?.closest(chapter ? '.TiMu' : '.questionLi'));
   const entries = roots.map((root, index) => entryFor(win, root, index, chapter));
-  for (const entry of entries) {
-    if (entries.filter(other => other.snapshot.key === entry.snapshot.key).length !== 1) {
-      entry.snapshot.supported = false; delete entry.snapshot.forceWritable; entry.snapshot.reason = '题目标识重复，无法安全定位。';
+  const keys = entries.map(entry => entry.snapshot.key);
+  for (const [index, entry] of entries.entries()) {
+    if (keys.indexOf(entry.snapshot.key) !== keys.lastIndexOf(entry.snapshot.key)) {
+      const reason = '题目标识重复，无法安全定位。';
+      entry.snapshot.supported = false;
+      delete entry.snapshot.forceWritable;
+      entry.snapshot.reason = reason;
+      if (chapter) {
+        entry.blockedReason = reason;
+        entry.snapshot.key = `unidentified-question:${index}`;
+      }
     }
   }
+  const blockedQuestion = chapter ? entries.find(entry => entry.blockedReason) : undefined;
+  const identityReason = blockedQuestion && `${blockedQuestion.blockedReason} 请核对第 ${blockedQuestion.snapshot.number} 题后继续。`;
   // A visible DOM count alone is not a paper census. Only known full-paper declarations qualify.
   const censusValues = Array.from(doc.querySelectorAll<HTMLInputElement>('input#questionIds,input[name=questionIds]')).map(node => node.value.trim());
   const declared = censusValues.length === 1 ? censusValues[0].split(/[,，\s]+/).filter(Boolean) : [];
@@ -429,7 +464,7 @@ export function inspectQuestionPage(win: Window): PageInspection {
     '.pagination', '.pager', '.layui-laypage', '[class~="pagination"]', '[class~="pager"]',
     '[rel=next]', '[rel=prev]', 'input[name=pageNum]', 'input[name=currentPage]',
   ].join(',')));
-  const allLoaded = !paginated && (idCensus
+  const allLoaded = !identityReason && !paginated && (idCensus
     || (chapter && !censusValues.length && chapterFormCensus(doc, entries))
     || (['homework', 'exam'].includes(scene) && homeworkExamCensus(doc, entries, paginated)));
   const complete = pageComplete(doc);
@@ -455,11 +490,12 @@ export function inspectQuestionPage(win: Window): PageInspection {
       ...(examFullPreviewAction(win) ? { canFullPreview: true } : {}),
     };
   }
-  const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && entries.length > 0;
+  const actionReady = scene === 'chapter-test' && Boolean(doc.querySelector('.testTit_status')) && !complete && !identityReason && entries.length > 0;
   return { entries, snapshot: { documentKey, scopeKey, scene, questions: entries.map(entry => entry.snapshot), complete, allLoaded,
     ...(loadingQuestions ? { loadingQuestions: true } : {}),
     ...(pagination ? { pagination } : {}),
     canSave: actionReady && Boolean(chapterAction(win, 'save')), canSubmit: actionReady && allLoaded && Boolean(chapterAction(win, 'submit')),
-    ...(scene === 'unsupported' ? { reason: '当前框架不是受支持的章节测验、作业或考试题目页面。' } : !entries.length ? { reason: '题目尚未加载。' } : {}),
+    ...(scene === 'unsupported' ? { reason: '当前框架不是受支持的章节测验、作业或考试题目页面。' }
+      : !entries.length ? { reason: '题目尚未加载。' } : identityReason ? { reason: identityReason } : {}),
   } };
 }
