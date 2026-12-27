@@ -6,6 +6,21 @@ export function isChapterStudyUrl(value: string): boolean {
   return /^\/(?:mooc-ans\/)?mycourse\/studentstudy\/?$/i.test(new URL(value).pathname);
 }
 
+/** Detect legacy Chaoxing study pages (mooc2=0 or classic tree without #coursetree). */
+export function isLegacyChapterStudyPage(doc: Document): boolean {
+  const href = doc.location?.href ?? doc.URL;
+  if (!isPlatformUrl(href, 'chaoxing')) return false;
+  try {
+    const url = new URL(href);
+    const mooc2 = url.searchParams.get('mooc2');
+    if (mooc2 === '0') return true;
+    if (/^\/(?:mooc-ans\/)?mycourse\/studentcourse\/?$/i.test(url.pathname)) return true;
+    if (isChapterStudyUrl(href) && !doc.querySelector('#coursetree')
+        && Boolean(doc.querySelector('.experience, .switchbtn, #chapterTree, .units'))) return true;
+  } catch { /* Ignore malformed URLs. */ }
+  return false;
+}
+
 export function readStudyCardLocation(value: string | undefined): StudyCardIdentity | undefined {
   if (!value || !isPlatformUrl(value, 'chaoxing')) return undefined;
   const url = new URL(value);
@@ -38,6 +53,7 @@ export interface ChapterPageSnapshot {
   activeCardIndex: number;
   frameKey: string;
   settled: boolean;
+  breakingMode?: boolean;
 }
 
 const frameKeys = new WeakMap<Element, number>();
@@ -86,6 +102,7 @@ export function readChapterPage(doc: Document): ChapterPageSnapshot | undefined 
   const cardCount = Math.max(cards.length, Number.isInteger(declaredCount) && declaredCount > 0 ? declaredCount : 1);
   let identity = frameKeys.get(frame);
   if (identity === undefined) { identity = ++nextFrameKey; frameKeys.set(frame, identity); }
+  const breakingMode = Boolean(tree.querySelector('.catalog_points_sa, .posCatalog_select.locked, .posCatalog_select.lock, .posCatalog_select[disabled]'));
   return {
     courseKey: `${courseId}:${clazzId}`,
     currentChapterId,
@@ -96,6 +113,7 @@ export function readChapterPage(doc: Document): ChapterPageSnapshot | undefined 
     activeCardIndex,
     frameKey: `${identity}:${activeCardIndex}:${contentId}:${frame.getAttribute('src') ?? ''}`,
     settled: !contentId || !activeId || contentId === activeId,
+    ...(breakingMode ? { breakingMode: true } : {}),
   };
 }
 

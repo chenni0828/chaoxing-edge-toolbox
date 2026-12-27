@@ -23,7 +23,8 @@ interface Choice {
 }
 
 const choiceSelector = '.ans-videoquiz-opt label,.ans-videoquiz-opt [role="radio"],.ans-videoquiz-opt [role="checkbox"]';
-const nativeWrongSelector = '#spanNot,#spanNotBack,#spanNotBackPoint';
+const nativeRewindSelector = '#spanNotBack,#spanNotBackPoint';
+const nativeWrongSelector = `#spanNot,${nativeRewindSelector}`;
 const nativeFeedbackSelector = `#spanHas,${nativeWrongSelector}`;
 const quizFeedbackSelector = '.ans-videoquiz-result,.ans-videoquiz-feedback,[data-quiz-result]';
 const feedbackSelector = `${quizFeedbackSelector},[role="status"],[role="alert"]`;
@@ -74,6 +75,10 @@ function feedbackOf(boundary: HTMLElement, root: HTMLElement | undefined): Set<V
     if (visible(node)) feedback.add(node.id === 'spanHas' ? 'correct' : 'wrong');
   }
   return feedback;
+}
+
+function hasRewindFeedback(boundary: HTMLElement): boolean {
+  return Array.from(boundary.querySelectorAll(nativeRewindSelector)).some(visible);
 }
 
 function isRetry(control: HTMLElement): boolean {
@@ -232,6 +237,8 @@ interface QuizSession {
   initial: boolean;
   retryClicked: boolean;
   continueClicked: boolean;
+  sawRewind: boolean;
+  closedSince?: number;
   answer?: string[];
   submission?: { wanted: string[]; clicked: Map<string, HTMLElement>; random: boolean; selectedAt: number };
   pending?: QuizSubmission;
@@ -240,6 +247,7 @@ interface QuizSession {
 
 const waitLimit = 15_000;
 const settleDelay = 150;
+const closeReleaseDelay = 600;
 const answerKey = (keys: string[]) => JSON.stringify([...keys].sort());
 
 /** Visit each non-empty checkbox combination once, without allocating the full power set. */
@@ -268,6 +276,7 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
   let current: QuizSession | undefined;
   let candidate: { key: string; since: number } | undefined;
   let openedAt = 0;
+  let unopenedClosedSince: number | undefined;
   let poll: number | undefined;
 
   function report(next: boolean, text: string): void {
@@ -288,6 +297,7 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
     current = undefined;
     candidate = undefined;
     openedAt = 0;
+    unopenedClosedSince = undefined;
   }
 
   function ownsVideo(): boolean {
@@ -302,7 +312,7 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
   function start(entry: QuizEntry, now: number): QuizSession {
     reset();
     current = { entry, abort: new AbortController(), phase: 'ready', tried: new Set(),
-      deadline: now + waitLimit, initial: true, retryClicked: false, continueClicked: false };
+      deadline: now + waitLimit, initial: true, retryClicked: false, continueClicked: false, sawRewind: false };
     return current;
   }
 
@@ -475,6 +485,16 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
     return Array.from(root.querySelectorAll(`#videoquiz-submit,${choiceSelector}`)).some(visible);
   }
 
+  function hasContinueControl(boundary: HTMLElement, root: HTMLElement | undefined): boolean {
+    const scope = root ?? boundary;
+    return Array.from(scope.querySelectorAll<HTMLElement>('#videoquiz-continue')).some(visible);
+  }
+
+  function isPopupGone(boundary: HTMLElement, root: HTMLElement | undefined, open: boolean): boolean {
+    const dialog = root?.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
+    return !open && !retryControl(boundary, root) && !hasContinueControl(boundary, root) && (!dialog || !visible(dialog));
+  }
+
   function scan(): void {
     if (!ownsVideo() || writing) return;
     const boundary = playerBoundary(doc);
@@ -485,17 +505,22 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
     const entry = open && root ? inspect(root) : undefined;
     if (open && !blocked) {
       openedAt = now;
+      unopenedClosedSince = undefined;
       report(true, '检测到视频内题目，正在等待题目就绪。');
     }
 
     let quiz = current;
     let freshQuestion = entry && (!quiz || otherQuestion(quiz, entry));
-    if (quiz && !freshQuestion) readVerdict(quiz, boundary, root, now);
+    if (quiz && !freshQuestion) {
+      if (hasRewindFeedback(boundary)) quiz.sawRewind = true;
+      readVerdict(quiz, boundary, root, now);
+    }
     // The next occurrence may reuse the exact same question content. A passed
     // form that has been detached cannot own the fresh replacement.
     if (quiz?.phase === 'passed' && entry?.submit && !quiz.entry.root.isConnected && quiz.entry.root !== entry.root) {
       freshQuestion = true;
     }
+    const popupGone = isPopupGone(boundary, root, open);
     if (quiz?.phase === 'passed' && !freshQuestion) {
       const next = root?.querySelector<HTMLElement>('#videoquiz-continue');
       if (next && visible(next)) {
@@ -505,11 +530,25 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
         } else if (!quiz.continueClicked) report(true, '视频题已答对，请在播放器中点击继续。');
         return;
       }
-      const dialog = root?.closest('[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
-      if (!open && !retryControl(boundary, root) && (!dialog || !visible(dialog))) {
+      if (popupGone) {
         reset();
         report(false, '视频题已通过，播放器已结束弹题。');
         return;
+      }
+    }
+    // Platform rewind (#spanNotBack / #spanNotBackPoint) or manual dismissal closes the
+    // quiz without reaching 'passed'. Release playback after a short debounce to avoid deadlock.
+    if (quiz && quiz.phase !== 'passed' && quiz.phase !== 'querying' && !freshQuestion) {
+      if (popupGone) {
+        quiz.closedSince ??= now;
+        if (now >= quiz.closedSince + closeReleaseDelay) {
+          const rewind = quiz.sawRewind;
+          reset();
+          report(false, rewind ? '视频题答错，平台已关闭弹题并要求回看片段。' : '视频题弹窗已关闭，恢复播放。');
+          return;
+        }
+      } else {
+        quiz.closedSince = undefined;
       }
     }
 
@@ -521,6 +560,16 @@ export function watchVideoQuiz(doc: Document, options: VideoQuizOptions): { isBl
       candidate = undefined;
     }
     if (!quiz) {
+      if (blocked && popupGone) {
+        unopenedClosedSince ??= now;
+        if (now >= unopenedClosedSince + closeReleaseDelay) {
+          reset();
+          report(false, '视频题弹窗已关闭，恢复播放。');
+          return;
+        }
+      } else {
+        unopenedClosedSince = undefined;
+      }
       if (blocked && now >= openedAt + waitLimit) report(true, '视频题控件尚未就绪，请在播放器中处理。');
       return;
     }

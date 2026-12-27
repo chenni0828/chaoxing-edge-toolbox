@@ -1,4 +1,4 @@
-import { observeChapterPage, readChapterPage, type ChapterPageSnapshot } from './adapters/chapter';
+import { isLegacyChapterStudyPage, observeChapterPage, readChapterPage, type ChapterPageSnapshot } from './adapters/chapter';
 import { createVideoQuizSession, type ResolveVideoQuiz } from './video-quiz-answer';
 import {
   defaultStudyPreferences, normalizeStudyPreferences,
@@ -177,8 +177,15 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     assertCurrent(current, false);
     notice(current.runId, 'clear');
     const result = await runtime.page({ action: 'navigate', chapterId, runId: current.runId }, current.abort.signal);
-    assertCurrent(current, false);
-    if (!result.ok) throw new Attention(result.error || '无法切换章节，请手动切换后继续。');
+    const latestPage = assertCurrent(current, false);
+    if (!result.ok) {
+      const errorText = result.error || '无法切换章节，请手动切换后继续。';
+      const locked = /尚未解锁/.test(errorText);
+      if (locked && (latestPage.breakingMode || preferences.chapterAnswerFinish === 'save' || session.savedDrafts?.length)) {
+        throw new Attention('目标章节尚未解锁（当前课程为闯关/顺序解锁模式）。若前置章节测验仅暂存草稿，请先提交前置测验或在设置中将测验完成方式改为「答齐后提交」后再继续。');
+      }
+      throw new Attention(errorText);
+    }
     const page = await waitForPage(current, value => value.currentChapterId === chapterId);
     current.chapterId = chapterId;
     current.frameKey = page.frameKey;
@@ -308,6 +315,12 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
       const page = assertCurrent(current);
       const chapter = page.chapters.find(value => value.id === current.chapterId);
       if (chapter?.completed) return;
+      for (const unsupported of scan.unsupportedJobs ?? []) {
+        if (work.processedJobs.has(unsupported.jobId)) continue;
+        work.processedJobs.add(unsupported.jobId);
+        work.incomplete = true;
+        recordSkip(`${title}：${unsupported.title}（暂不支持${unsupported.reason}，已跳过）`);
+      }
       const target = scan.cardReady ? scan.targets.find(value => (value.isTaskPoint || value.type === 'chapter-test')
         && !work.processed.has(value.key) && replacedQuizDocuments.get(value.key) !== value.documentKey) : undefined;
       if (!target) {
@@ -597,7 +610,13 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
     if (disposed || pageHidden || !initialized || worker) return;
     if (!isEnabled()) { emit({ phase: 'disabled', running: false, message: '章节学习已关闭。', taskType: undefined }); return; }
     const page = readChapterPage(doc);
-    if (!page) { emit({ phase: 'unsupported', running: false, message: '请打开课程章节详情页，等待目录加载。', taskType: undefined }); return; }
+    if (!page) {
+      const legacy = isLegacyChapterStudyPage(doc);
+      emit({ phase: 'unsupported', running: false,
+        message: legacy ? '检测到旧版学习通章节页，请先点击页面上的「体验新版」切换后再开启章节学习。' : '请打开课程章节详情页，等待目录加载。',
+        taskType: undefined });
+      return;
+    }
     if (!page.settled) { emit({ phase: 'waiting', running: false, message: '等待章节页面切换完成。' }); return; }
     emit({ chapterTitle: page.chapterTitle });
     let isNew = false;

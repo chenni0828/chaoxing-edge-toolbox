@@ -138,7 +138,7 @@ export function installChapterStudy(window: Window): FeatureController {
         const snapshot = { documentKey: discovery.documentKey, tasks: discovery.tasks, cardReady: discovery.cardReady,
           chapterId: discovery.chapterId, cardIndex: discovery.cardIndex,
           attachmentInventoryReady: discovery.attachmentInventoryReady, attachmentJobIds: discovery.attachmentJobIds,
-          finishedJobIds: discovery.finishedJobIds, warning: discovery.warning };
+          finishedJobIds: discovery.finishedJobIds, unsupportedJobs: discovery.unsupportedJobs, warning: discovery.warning };
         const warning = [snapshot.warning, rateHook.warning()].filter(Boolean).join(' ');
         return { ok: true, snapshot: { ...snapshot, ...(warning ? { warning } : {}) } };
       }

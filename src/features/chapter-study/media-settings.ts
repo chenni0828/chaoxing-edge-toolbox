@@ -6,6 +6,7 @@ const sameRate = (a: number, b: number): boolean => Math.abs(a - b) < 0.01;
 /** An active media task owns its own preference writes and preserves later player changes. */
 export class StudyMediaSettings {
   private selected: number;
+  private maxSafeRate?: number;
   private fallback?: number;
   private observed: number;
   private restoreRate: number;
@@ -19,11 +20,30 @@ export class StudyMediaSettings {
   private displays = new Map<HTMLElement, string>();
   private stopped = false;
 
-  constructor(private readonly media: HTMLMediaElement, private readonly scope: StudyTaskScope, preferences: StudyPreferences) {
+  constructor(
+    private readonly media: HTMLMediaElement,
+    private readonly scope: StudyTaskScope,
+    preferences: StudyPreferences,
+    options?: { maxSafeRate?: number },
+  ) {
     this.selected = preferences.playbackRate;
+    this.maxSafeRate = options?.maxSafeRate;
     this.selectedMute = preferences.muted;
     this.observed = this.restoreRate = media.playbackRate;
     this.restoreMute = media.muted;
+  }
+
+  private targetSelected(): number {
+    return this.maxSafeRate !== undefined ? Math.min(this.selected, this.maxSafeRate) : this.selected;
+  }
+
+  setMaxSafeRate(limit: number | undefined): boolean {
+    if (this.maxSafeRate === limit) return false;
+    const before = this.fallback ?? this.targetSelected();
+    this.maxSafeRate = limit;
+    if (this.fallback !== undefined && limit !== undefined && this.fallback > limit) this.fallback = limit;
+    const after = this.fallback ?? this.targetSelected();
+    return !sameRate(before, after);
   }
 
   private selectMenuRate(rate: number): boolean {
@@ -67,7 +87,13 @@ export class StudyMediaSettings {
 
   describeRate(): string {
     const actual = this.media.playbackRate;
-    if (this.fallback !== undefined && !sameRate(this.fallback, this.selected)) return `实际 ${actual} 倍速，设定 ${this.selected} 倍，已降档至 ${this.fallback} 倍`;
+    const target = this.targetSelected();
+    if (this.fallback !== undefined && !sameRate(this.fallback, target)) {
+      return `实际 ${actual} 倍速，设定 ${this.selected} 倍，已降档至 ${this.fallback} 倍`;
+    }
+    if (this.maxSafeRate !== undefined && this.selected > this.maxSafeRate) {
+      return `实际 ${actual} 倍速（禁拖视频已限速 ≤${this.maxSafeRate} 倍）`;
+    }
     return sameRate(actual, this.selected) ? `${actual} 倍速` : `实际 ${actual} 倍速，设定 ${this.selected} 倍`;
   }
 
@@ -94,7 +120,7 @@ export class StudyMediaSettings {
   recoveryRate(retryAtOne: boolean): number | undefined {
     this.observeRate();
     // A failed source reload can reset playbackRate to 1 before the lower rate was tried.
-    const failed = this.fallback ?? (this.followPlayer ? this.media.playbackRate : this.selected);
+    const failed = this.fallback ?? (this.followPlayer ? this.media.playbackRate : this.targetSelected());
     this.pending = undefined;
     this.followPlayer = false;
     if (failed <= 1 && !retryAtOne) return undefined;
@@ -106,7 +132,7 @@ export class StudyMediaSettings {
     this.scope.check();
     this.observeRate();
     if (this.stopped || (this.followPlayer && !syncMenu)) return;
-    const rate = this.fallback ?? this.selected;
+    const rate = this.fallback ?? this.targetSelected();
     if (!syncMenu && (this.pending?.rate === rate || sameRate(this.media.playbackRate, rate))) return;
     this.followPlayer = false;
     const attempt = { rate };

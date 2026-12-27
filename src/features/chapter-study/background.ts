@@ -150,10 +150,14 @@ export function installStudyBroker(): void {
         targets.push({ ...task, isTaskPoint, frameId: source.frameId, documentId: source.documentId, documentKey: snapshot.documentKey });
       }
     }
+    const unsupportedJobs = (activeCard.unsupportedJobs ?? [])
+      .filter(item => allowedJobs.has(item.jobId) && !matchedJobs.has(item.jobId) && !finished.has(item.jobId));
+    const unsupportedJobIds = new Set(unsupportedJobs.map(item => item.jobId));
     return { targets, cardReady: activeCard.cardReady, warnings: [...warnings],
       ...(finished.size ? { finishedJobIds: [...finished] } : {}),
       ...(activeCard.attachmentInventoryReady ? { pendingJobIds: [...allowedJobs] } : {}),
-      unmatchedJobIds: [...allowedJobs].filter(jobId => !matchedJobs.has(jobId)) };
+      ...(unsupportedJobs.length ? { unsupportedJobs } : {}),
+      unmatchedJobIds: [...allowedJobs].filter(jobId => !matchedJobs.has(jobId) && !unsupportedJobIds.has(jobId)) };
   };
   chrome.runtime.onConnect.addListener(port => {
     if (port.name !== STUDY_PORT || !port.sender || !isSupportedContent(port.sender, 'chaoxing')) return;

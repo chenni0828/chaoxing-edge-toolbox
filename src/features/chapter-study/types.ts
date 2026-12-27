@@ -37,10 +37,12 @@ export function normalizeStudyPreferences(value: unknown): StudyPreferences {
 }
 export type StudyTaskType = 'video' | 'courseware' | 'audio-ppt' | 'book' | 'hyperlink' | 'chapter-test';
 export interface StudyTask { key: string; type: StudyTaskType; title: string; jobId: string; isTaskPoint: boolean }
+export interface StudyUnsupportedJob { jobId: string; title: string; reason: string }
 export interface StudyCardIdentity { chapterId: string; cardIndex: number }
 export interface StudyFrameSnapshot {
   documentKey: string; tasks: StudyTask[]; cardReady: boolean; warning?: string;
   chapterId?: string; cardIndex?: number; attachmentInventoryReady?: boolean; attachmentJobIds?: string[]; finishedJobIds?: string[];
+  unsupportedJobs?: StudyUnsupportedJob[];
 }
 export interface StudyTaskOutcome { status: 'acted' | 'skipped' | 'attention'; message: string; chapterIncomplete?: boolean }
 export interface ChapterTestOutcome extends StudyTaskOutcome { draftSaveUnconfirmed?: true; frameChangedBeforeAnswer?: true }
@@ -61,6 +63,7 @@ export interface StudyTarget extends StudyTask { frameId: number; documentId?: s
 export interface StudyScanResult {
   targets: StudyTarget[]; cardReady: boolean; warnings: string[];
   pendingJobIds?: string[]; finishedJobIds?: string[]; unmatchedJobIds: string[];
+  unsupportedJobs?: StudyUnsupportedJob[];
 }
 export type StudyPageRequest =
   | StudyQuizReply

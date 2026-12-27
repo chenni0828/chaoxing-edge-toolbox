@@ -93,6 +93,9 @@ export function isStudyPageResult(value: unknown): value is StudyPageResult {
     if (snapshot.attachmentInventoryReady !== undefined && typeof snapshot.attachmentInventoryReady !== 'boolean') return false;
     if (snapshot.attachmentJobIds !== undefined && !isJobList(snapshot.attachmentJobIds)) return false;
     if (snapshot.finishedJobIds !== undefined && !isJobList(snapshot.finishedJobIds)) return false;
+    if (snapshot.unsupportedJobs !== undefined && (!Array.isArray(snapshot.unsupportedJobs) || snapshot.unsupportedJobs.length > 300
+        || !snapshot.unsupportedJobs.every(item => record(item) && short(item.jobId, 100) && Boolean(item.jobId)
+          && short(item.title, 300) && short(item.reason, 120)))) return false;
     if (!snapshot.tasks.every(task => record(task) && short(task.key, 300) && typeof task.type === 'string' && taskTypes.has(task.type)
         && short(task.title, 300) && short(task.jobId, 100) && typeof task.isTaskPoint === 'boolean')) return false;
   }

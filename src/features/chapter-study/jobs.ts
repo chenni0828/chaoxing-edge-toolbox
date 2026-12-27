@@ -60,6 +60,15 @@ function hasNewFaceRecognition(win: Window): boolean {
 }
 
 const mediaNetworkErrors = ['网络错误导致视频下载中途失败', '网络的问题无法加载'];
+const STALL_TIMEOUT_MS = 25_000;
+const AUDIO_CONFIRM_TIMEOUT_MS = 12_000;
+
+/** 识别平台“禁止拖动进度条”提示，高倍速时主动限速以防进度被服务端重置。 */
+function hasVideoSeekRestriction(doc: Document): boolean {
+  const tip = doc.querySelector('.toolTipBox1');
+  const text = tip?.textContent ?? '';
+  return /未完成任务点前无法拖动|无法拖动或定位进度|禁止拖动/.test(text);
+}
 
 /** 忽略播放器保留在隐藏弹窗里的旧错误文案。 */
 function mediaLoadError(doc: Document): string {
@@ -147,8 +156,11 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
   if (!doc.querySelector('#video,#audio')) return attention('视频检测不到，请尝试刷新或者手动切换下一章。');
   const activeMedia = media;
   const isVideo = activeMedia.tagName === 'VIDEO';
+  const shouldWaitForPass = isVideo || (entry.task.isTaskPoint && Boolean(entry.task.jobId));
   const originalAutoplay = activeMedia.autoplay;
-  const mediaSettings = new StudyMediaSettings(activeMedia, scope, preferences());
+  const mediaSettings = new StudyMediaSettings(activeMedia, scope, preferences(), {
+    maxSafeRate: isVideo && hasVideoSeekRestriction(doc) ? 2 : undefined,
+  });
   const bar = doc.querySelector<HTMLElement>('.vjs-control-bar');
   const previousOpacity = bar?.style.opacity;
   // 单个视频的弹题策略在开始时就固定，修改从下一个视频生效。
@@ -169,6 +181,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
     let quizBlocked = false;
     let resumeAfterQuiz = false;
     let completionDeadline: number | undefined;
+    let stallCheck: { time: number; at: number } | undefined;
     let lastProgress: { phase: StudyPlaybackPhase; message: string } | undefined;
     const timers: { reload?: number; start?: number; skip?: number; completion?: number } = {};
     const hasFace = () => hasFaceRecognition(entry.owner) || hasNewFaceRecognition(entry.owner);
@@ -184,7 +197,10 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         if (!activeMedia.paused && !activeMedia.ended) activeMedia.pause();
         return;
       }
-      if (event) clearPendingSkip();
+      if (event) {
+        clearPendingSkip();
+        stallCheck = Number.isFinite(activeMedia.currentTime) ? { time: activeMedia.currentTime, at: Date.now() } : undefined;
+      }
       if (!hasFace() && !recovering) progress('playing', `音视频正在播放（${mediaSettings.describeRate()}）。`);
     };
     const onRateChange = () => {
@@ -245,37 +261,43 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
       try { scope.check(); return true; } catch { return false; }
     }
 
-    function finishPassedVideo(): boolean {
-      if (!isVideo || !activeMedia.ended || !isStudyTaskPassed(entry)) return false;
-      finish(acted('视频播放结束，平台已确认任务点完成。'));
+    function finishPassedMedia(): boolean {
+      if (!shouldWaitForPass || !activeMedia.ended || !isStudyTaskPassed(entry)) return false;
+      finish(acted(isVideo ? '视频播放结束，平台已确认任务点完成。' : '音频播放结束，平台已确认任务点完成。'));
       return true;
     }
 
-    function checkVideoEnd(): void {
+    function checkMediaEnd(): void {
       timers.completion = undefined;
       if (!ownsMedia() || !activeMedia.ended) {
         completionDeadline = undefined;
         return;
       }
-      if (finishPassedVideo()) return;
+      if (finishPassedMedia()) return;
       if (quizBlocked || quiz?.isBlocking()) completionDeadline = undefined;
       else {
-        completionDeadline ??= Date.now() + 30_000;
-        progress('confirming', '视频播放结束，等待平台确认任务点完成。');
+        const timeoutMs = isVideo ? 30_000 : AUDIO_CONFIRM_TIMEOUT_MS;
+        completionDeadline ??= Date.now() + timeoutMs;
+        progress('confirming', isVideo ? '视频播放结束，等待平台确认任务点完成。' : '音频播放结束，等待平台确认任务点完成。');
         if (Date.now() >= completionDeadline) {
-          finish(attention('视频已播放结束，平台仍未确认任务点完成，请检查播放器后继续。'));
+          if (isVideo) {
+            finish(attention('视频已播放结束，平台仍未确认任务点完成，请检查播放器后继续。'));
+          } else {
+            finish(acted('音频播放结束，等待目录绿勾确认。'));
+          }
           return;
         }
       }
-      if (!settled) timers.completion = entry.owner.setTimeout(checkVideoEnd, 250);
+      if (!settled) timers.completion = entry.owner.setTimeout(checkMediaEnd, 250);
     }
 
     function onEnded(): void {
-      if (!isVideo) {
+      stallCheck = undefined;
+      if (!shouldWaitForPass) {
         if (!recovering) finish(acted('音视频播放结束，等待目录绿勾确认。'));
         return;
       }
-      if (timers.completion === undefined) checkVideoEnd();
+      if (timers.completion === undefined) checkMediaEnd();
     }
 
     function flushQuizResume(): void {
@@ -412,6 +434,7 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         return;
       }
       recovering = true;
+      stallCheck = undefined;
       const generation = ++playbackGeneration;
       const interrupted = () => settled || scope.signal.aborted || generation !== playbackGeneration
         || activeMedia.ended || quizBlocked || quiz?.isBlocking();
@@ -545,25 +568,45 @@ async function runMedia(entry: DiscoveredStudyTask, scope: StudyTaskScope, prefe
         quiz = watchVideoQuiz(doc, {
           mode: quizPolicy, signal: scope.signal, resolve: resolveQuiz, onState: onQuizState,
           canAutoContinue: () => preferences().autoResume,
-          isCurrent: () => ownsMedia() && !finishPassedVideo(),
+          isCurrent: () => ownsMedia() && !finishPassedMedia(),
         });
         if (settled) { quiz.dispose(); return; }
       }
       // “静音播放”直接映射到媒体元素的 muted 标志。
       mediaSettings.applyMute();
-      // 保留已播完或正在答题的视频位置。
-      if (isVideo && activeMedia.ended) onEnded();
-      else if (!quizBlocked) activeMedia.currentTime = 0;
+      // 保留平台已恢复的有效播放进度；仅在无效位置或卡在末尾未结束时归零。
+      if (activeMedia.ended) onEnded();
+      else if (!quizBlocked) {
+        const current = activeMedia.currentTime;
+        const duration = activeMedia.duration;
+        const atTail = Number.isFinite(duration) && duration > 5 && current >= duration - 1;
+        if (!Number.isFinite(current) || current < 0 || atTail) activeMedia.currentTime = 0;
+      }
       if (settled) return;
 
       timers.reload = entry.owner.setInterval(() => {
         if (settled || recovering || timers.skip !== undefined) return;
-        if (activeMedia.ended) { if (isVideo) onEnded(); return; }
-        if (hasFace()) { void playFunction(); return; }
+        if (activeMedia.ended) { onEnded(); return; }
+        if (isVideo && hasVideoSeekRestriction(doc) && mediaSettings.setMaxSafeRate(2)) {
+          void mediaSettings.applyRate(true).then(() => onRateChange()).catch(() => undefined);
+        }
+        if (hasFace()) { stallCheck = undefined; void playFunction(); return; }
         const dialog = mediaLoadError(doc);
         if (!dialog) ignoredDialog = '';
         const failure = mediaFailure(activeMedia, dialog === ignoredDialog ? '' : dialog);
-        if (failure) void recoverMedia(failure);
+        if (failure) { stallCheck = undefined; void recoverMedia(failure); return; }
+        if (!activeMedia.paused && !quizBlocked && !quiz?.isBlocking()) {
+          const current = activeMedia.currentTime;
+          const now = Date.now();
+          if (!stallCheck || !Number.isFinite(current) || Math.abs(current - stallCheck.time) >= 0.5) {
+            stallCheck = Number.isFinite(current) ? { time: current, at: now } : undefined;
+          } else if (now - stallCheck.at >= STALL_TIMEOUT_MS) {
+            stallCheck = undefined;
+            void recoverMedia({ message: '音视频缓冲停滞', transient: true });
+          }
+        } else {
+          stallCheck = undefined;
+        }
       }, 3000);
 
       const generation = playbackGeneration;
@@ -646,6 +689,31 @@ async function runAudioPpt(win: StudyPageWindow, scope: StudyTaskScope): Promise
   return acted('带音频 PPT 已按页翻阅，等待目录绿勾确认。');
 }
 
+function readTimedBookMaxPage(win: StudyPageWindow, jumper: HTMLInputElement): number | undefined {
+  const candidates: unknown[] = [win.epage, jumper.getAttribute('max')];
+  for (const selector of ['.totalPage', '#totalPage', '#pagecount', '.pageCount']) {
+    const text = win.document.querySelector(selector)?.textContent ?? '';
+    const match = text.match(/(\d+)/);
+    if (match) candidates.push(match[1]);
+  }
+  const parentText = jumper.parentElement?.textContent ?? '';
+  const slashMatch = parentText.match(/\/\s*(\d+)/);
+  if (slashMatch) candidates.push(slashMatch[1]);
+  for (const raw of candidates) {
+    const parsed = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100_000) return parsed;
+  }
+  return undefined;
+}
+
+function timedBookTargetPages(maxPage: number | undefined): string[] {
+  if (maxPage === undefined) return ['5', '7'];
+  if (maxPage <= 1) return ['1'];
+  const second = Math.min(7, maxPage);
+  const first = Math.min(5, Math.max(1, second - 1));
+  return first === second ? [String(second)] : [String(first), String(second)];
+}
+
 async function readTimedBook(win: StudyPageWindow, scope: StudyTaskScope): Promise<StudyTaskOutcome> {
   const initialDocument = win.document;
   const checkDocument = (): void => {
@@ -671,8 +739,9 @@ async function readTimedBook(win: StudyPageWindow, scope: StudyTaskScope): Promi
   const parsed = Number.parseInt(new URL(win.location.href).searchParams.get('timing') || '60', 10);
   if (!Number.isFinite(parsed) || parsed < 0 || parsed > 86400) return attention('长时阅读的 timing 参数无效，已保留人工处理。');
   const interval = (parsed + 3) * 1000;
+  const targetPages = timedBookTargetPages(readTimedBookMaxPage(win, jumper));
   await scope.wait(3000);
-  for (const page of ['5', '7']) {
+  for (const page of targetPages) {
     await scope.wait(interval);
     checkDocument();
     jumper.value = page;

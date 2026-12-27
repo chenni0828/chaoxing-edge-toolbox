@@ -1,5 +1,6 @@
-import type { StudyFrameSnapshot, StudyTask, StudyTaskType } from './types';
+import type { StudyFrameSnapshot, StudyTask, StudyTaskType, StudyUnsupportedJob } from './types';
 import { readStudyCardLocation } from './adapters/chapter';
+import { findPdfReaderFrame, isPdfCoursewareWindow } from './pdf-reader';
 import { visible } from '../question-answer/adapters/shared';
 
 export interface StudyPageWindow extends Window {
@@ -13,9 +14,37 @@ export interface StudyPageWindow extends Window {
 }
 
 type Metadata = Record<string, unknown>;
-interface Attachment { job?: unknown; isPassed?: unknown; jobid?: unknown; property?: Metadata }
+interface Attachment { job?: unknown; isPassed?: unknown; jobid?: unknown; type?: unknown; property?: Metadata }
 export interface DiscoveredStudyTask { task: StudyTask; owner: StudyPageWindow; element?: Element }
 export interface StudyDiscovery extends StudyFrameSnapshot { entries: DiscoveredStudyTask[] }
+
+const UNSUPPORTED_ATTACHMENT_REASONS: Record<string, string> = {
+  live: '直播任务',
+  insertlive: '直播任务',
+  bbs: '讨论任务',
+  insertbbs: '讨论任务',
+  insertread: '专题阅读任务',
+  vote: '投票任务',
+  insertvote: '投票任务',
+  questionnaire: '问卷任务',
+  insertquestionnaire: '问卷任务',
+  microcourse: '微课任务',
+  insertmicrocourse: '微课任务',
+};
+
+function unsupportedReasonOf(typeValue: unknown, moduleValue: unknown): string | undefined {
+  for (const raw of [moduleValue, typeValue]) {
+    if (typeof raw !== 'string') continue;
+    const key = raw.trim().toLowerCase();
+    if (key && key in UNSUPPORTED_ATTACHMENT_REASONS) return UNSUPPORTED_ATTACHMENT_REASONS[key];
+  }
+  return undefined;
+}
+
+function unsupportedTitleOf(property: Metadata | undefined, fallback: string): string {
+  const title = property?.name ?? property?.title ?? property?.bookname;
+  return typeof title === 'string' && title.trim() ? title.trim().slice(0, 300) : fallback;
+}
 
 function record(value: unknown): Metadata | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Metadata : undefined;
@@ -47,7 +76,16 @@ function attachmentId(item: Attachment): string {
 
 function frameJobId(frame: Element): string {
   const data = readData(frame);
-  return textId(frame.getAttribute('jobid')) || textId(data?.jobid) || textId(data?._jobid);
+  const direct = textId(frame.getAttribute('jobid')) || textId(data?.jobid) || textId(data?._jobid);
+  if (direct) return direct;
+  try {
+    const src = frame.getAttribute('src');
+    if (src) {
+      const params = new URL(src, frame.ownerDocument?.baseURI).searchParams;
+      return textId(params.get('jobid')) || textId(params.get('_jobid')) || textId(params.get('jobId'));
+    }
+  } catch { /* Ignore malformed iframe src URLs. */ }
+  return '';
 }
 
 function ancestry(win: StudyPageWindow): StudyPageWindow[] {
@@ -112,9 +150,13 @@ function titleFor(property: Metadata | undefined, type: StudyTaskType): string {
   return typeof title === 'string' && title.trim() ? title.trim().slice(0, 300) : fallback[type];
 }
 
-function taskJobId(win: StudyPageWindow, data: Metadata[]): string {
+function taskJobId(win: StudyPageWindow, data: Metadata[], element?: Element): string {
   const metadataId = data.map(item => textId(item.jobid) || textId(item._jobid)).find(Boolean);
   if (metadataId) return metadataId;
+  if (element?.tagName === 'IFRAME') {
+    const elementId = frameJobId(element);
+    if (elementId) return elementId;
+  }
   try {
     if (win.frameElement) return frameJobId(win.frameElement) || localJobId(win);
   } catch { /* The URL can still identify a cross-origin child task. */ }
@@ -123,7 +165,7 @@ function taskJobId(win: StudyPageWindow, data: Metadata[]): string {
 
 function matchTask(win: StudyPageWindow, type: StudyTaskType, element?: Element): StudyTask | undefined {
   const data = metadata(win, element);
-  const jobId = taskJobId(win, data);
+  const jobId = taskJobId(win, data, element);
   const lists = ancestry(win).flatMap(owner => attachmentList(owner) ?? []);
   const attachment = jobId ? lists.find(item => attachmentId(item) === jobId) : undefined;
   if (attachment) {
@@ -183,7 +225,10 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
   const video = doc.querySelector('#video,#audio');
   const test = doc.querySelector('.TiMu');
   const completedTest = Array.from(doc.querySelectorAll('.testTit_status_complete')).find(visible);
-  const courseware = doc.querySelector('#img.imglook');
+  const pdfFrame = findPdfReaderFrame(doc);
+  const courseware = doc.querySelector('#img.imglook')
+    ?? (pdfFrame && frameJobId(pdfFrame) ? pdfFrame : null)
+    ?? (isPdfCoursewareWindow(win) ? doc.documentElement : null);
   const audioPpt = doc.querySelector('.swiper-container');
   const timedReader = doc.querySelector('iframe[name="bookifame"][src*="timing"]');
   const hyperlink = doc.querySelector('#hyperlink');
@@ -219,7 +264,7 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
     }
     else {
       const data = metadata(win, candidate.element);
-      const jobId = taskJobId(win, data);
+      const jobId = taskJobId(win, data, candidate.element);
       const attached = ancestry(win).some(owner => attachmentList(owner)?.some(item => attachmentId(item) === jobId));
       if (!attached) warnings.push(`已发现${titleFor(undefined, candidate.type)}，但无法关联未完成任务点，已保留人工处理。`);
     }
@@ -227,13 +272,19 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
   const isCard = Boolean(readStudyCardLocation(win.location.href));
   const list = isCard ? attachmentList(win) : undefined;
   const pending = new Set<string>();
+  const unsupportedMap = new Map<string, StudyUnsupportedJob>();
   let pendingWithoutId = false;
   for (const item of list ?? []) {
     const jobId = attachmentId(item);
     if (truth(item.isPassed) && jobId) finishedJobIds.add(jobId);
     else if (truth(item.job)) {
-      if (jobId) pending.add(jobId);
-      else pendingWithoutId = true;
+      if (jobId) {
+        pending.add(jobId);
+        const reason = unsupportedReasonOf(item.type, item.property?.module);
+        if (reason && !unsupportedMap.has(jobId)) {
+          unsupportedMap.set(jobId, { jobId, title: unsupportedTitleOf(item.property, reason), reason });
+        }
+      } else pendingWithoutId = true;
     }
   }
   if (isCard) for (const frame of doc.querySelectorAll('iframe')) {
@@ -242,16 +293,26 @@ export function discoverStudyTasks(win: StudyPageWindow, documentKey: string): S
     if (truth(data?.isPassed) || frame.parentElement?.classList.contains('ans-job-finished')) {
       if (jobId) finishedJobIds.add(jobId);
     } else if (truth(data?.job) || truth(data?.isJob) || truth(data?.isTaskPoint)) {
-      if (jobId) pending.add(jobId);
-      else pendingWithoutId = true;
+      if (jobId) {
+        pending.add(jobId);
+        const reason = unsupportedReasonOf(data?.type, data?.module);
+        if (reason && !unsupportedMap.has(jobId)) {
+          unsupportedMap.set(jobId, { jobId, title: unsupportedTitleOf(data, reason), reason });
+        }
+      } else pendingWithoutId = true;
     }
   }
-  for (const jobId of finishedJobIds) pending.delete(jobId);
+  for (const jobId of finishedJobIds) {
+    pending.delete(jobId);
+    unsupportedMap.delete(jobId);
+  }
+  const unsupportedJobs = [...unsupportedMap.values()];
   return { documentKey, tasks: entries.map(entry => entry.task), entries,
     ...snapshotScope(win),
     ...(list ? { attachmentInventoryReady: true } : {}),
     ...(list || pending.size ? { attachmentJobIds: [...pending] } : {}),
     ...(finishedJobIds.size ? { finishedJobIds: [...finishedJobIds] } : {}),
+    ...(unsupportedJobs.length ? { unsupportedJobs } : {}),
     cardReady: isCard && !readerLoading && !pendingWithoutId && doc.readyState !== 'loading',
     ...(warnings.length ? { warning: warnings.join(' ') } : {}) };
 }
