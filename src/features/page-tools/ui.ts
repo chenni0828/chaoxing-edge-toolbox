@@ -1,50 +1,68 @@
 import { pageToolsTitle, readPageContext, type PageContext } from '../../platform/page-context';
 import { createAllowPasteView } from '../allow-paste/ui';
+import { createSegmentedControl } from '../floating-toolbox/segmented';
 import { createQuestionExtractView } from '../question-extract/ui';
+import { createQuickLookupView } from '../quick-lookup/ui';
 import type { Settings } from '../toolbox-settings/types';
 import type { WorkspaceContext, WorkspaceView } from '../workspace-registry';
 import { createQuestionAnswerView } from '../question-answer/ui';
-
-/** Scenes with a shared question grid reuse its preview/copy UI instead of mounting extraction again. */
-export function createSceneToolsView(dependencies: WorkspaceContext, options: { includeExtraction?: boolean } = {}): WorkspaceView {
-  const includeExtraction = options.includeExtraction ?? true;
-  const root = document.createElement('details');
-  root.className = 'scene-tools';
-  const summary = document.createElement('summary');
-  summary.textContent = includeExtraction ? '提取与复制 · 允许粘贴' : '允许粘贴';
-  const content = document.createElement('div');
-  content.className = 'scene-tools-content';
-  const paste = createAllowPasteView(dependencies);
-  const extraction = includeExtraction ? createQuestionExtractView(dependencies) : undefined;
-  content.append(paste.element);
-  if (extraction) content.append(extraction.element);
-  root.append(summary, content);
-  return {
-    element: root,
-    update(settings, saving) { paste.update(settings, saving); extraction?.update(settings, saving); },
-    dispose() { paste.dispose(); extraction?.dispose(); root.remove(); },
-  };
-}
 
 /** A scene workspace composes feature views without owning their behavior or drafts. */
 export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceView {
   const root = document.createElement('section');
   root.className = 'page-tools-workspace';
   const scene = readPageContext(document);
-  const answer = dependencies.questionAnswer && (scene === 'homework' || scene === 'exam')
-    ? createQuestionAnswerView({ answer: dependencies.questionAnswer, openSettings: dependencies.openSettings, title: pageToolsTitle(scene) }) : undefined;
-  const tools = createSceneToolsView(dependencies, { includeExtraction: !answer });
-  if (answer) root.append(answer.element);
-  else (tools.element as HTMLDetailsElement).open = true;
-  root.append(tools.element);
+  if (dependencies.questionAnswer && (scene === 'homework' || scene === 'exam')) {
+    const paste = createAllowPasteView(dependencies, { inline: true });
+    const answer = createQuestionAnswerView({
+      answer: dependencies.questionAnswer,
+      openSettings: dependencies.openSettings,
+      setShellStatus: dependencies.setShellStatus,
+      title: pageToolsTitle(scene),
+      scene,
+      allowPasteView: paste,
+    });
+    root.append(answer.element);
+    return {
+      element: root,
+      update(settings: Settings | undefined, saving: boolean): void { answer.update(settings, saving); },
+      updatePage(context: PageContext): void { root.setAttribute('aria-label', `${pageToolsTitle(context)}辅助工具`); },
+      refresh(): void { answer.refresh?.(); },
+      activateSection(section: string): void { answer.activateSection?.(section); },
+      dispose(): void { answer.dispose(); root.remove(); },
+    };
+  }
+
+  const paste = createAllowPasteView(dependencies);
+  const extraction = createQuestionExtractView(dependencies);
+  const lookup = createQuickLookupView({ openSettings: dependencies.openSettings });
+  const extractPanel = document.createElement('div');
+  extractPanel.className = 'cx-tab-panel';
+  extractPanel.append(paste.element, extraction.element);
+  const lookupPanel = document.createElement('div');
+  lookupPanel.className = 'cx-tab-panel';
+  lookupPanel.append(lookup.element);
+  const segmented = createSegmentedControl({
+    ariaLabel: '页面工具切换',
+    tabs: [
+      { id: 'extract', label: '题目提取', panel: extractPanel },
+      { id: 'lookup', label: '快速查题', panel: lookupPanel },
+    ],
+    initial: 'extract',
+  });
+  root.append(segmented.element, extractPanel, lookupPanel);
   return {
     element: root,
     update(settings: Settings | undefined, saving: boolean): void {
-      answer?.update(settings, saving);
-      tools.update(settings, saving);
+      paste.update(settings, saving);
+      extraction.update(settings, saving);
+      lookup.update(settings, saving);
     },
     updatePage(context: PageContext): void { root.setAttribute('aria-label', `${pageToolsTitle(context)}辅助工具`); },
-    refresh(): void { answer?.refresh?.(); },
-    dispose(): void { answer?.dispose(); tools.dispose(); root.remove(); },
+    activateSection(section: string): void {
+      if (section === 'lookup') segmented.select('lookup');
+      else if (section === 'extract') segmented.select('extract');
+    },
+    dispose(): void { segmented.dispose(); paste.dispose(); extraction.dispose(); lookup.dispose(); root.remove(); },
   };
 }

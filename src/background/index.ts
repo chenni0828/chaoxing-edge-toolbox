@@ -17,6 +17,7 @@ import { answerSourceRoutes, subscribeStoredAnswerSource } from '../features/que
 import { configBackupRoutes } from '../features/config-backup/background';
 import { pacingRoutes, subscribeStoredPacing } from '../features/answer-pacing/background';
 import { localQuestionBankRoutes } from '../features/local-question-bank/background';
+import { installQuickLookupBroker } from '../features/quick-lookup/background';
 
 async function showSettings(section: unknown): Promise<void> {
   const view = section === 'api' || section === 'floating' || section === 'question-bank' ? section : 'features';
@@ -70,3 +71,4 @@ installQuestionGenerationBroker();
 installStudyBroker();
 installStudyNotifications();
 installZjoocStudyBackground();
+installQuickLookupBroker();
