@@ -60,29 +60,33 @@ export function installFloatingContainer(dependencies: {
     style('left', String(point.x) + 'px');
     style('top', String(point.y) + 'px');
   }
+  function margin(): number {
+    return preferences.hidden ? TOOLBOX_LAYOUT.dotViewportMargin : TOOLBOX_LAYOUT.viewportMargin;
+  }
   function availableHeight(view: Viewport): void {
-    const area = viewportArea(view);
+    const area = viewportArea(view, margin());
     style('--toolbox-max-height', String(Math.max(0, area.top + area.height - point.y)) + 'px');
   }
   function width(view: Viewport): void {
-    const area = viewportArea(view);
+    const area = viewportArea(view, margin());
     const preferred = preferences.hidden ? TOOLBOX_LAYOUT.dotTargetSize
       : preferences.minimized ? TOOLBOX_LAYOUT.compactWidth : TOOLBOX_LAYOUT.expandedWidth;
     style('width', String(Math.min(preferred, area.width)) + 'px');
   }
   function rememberPosition(): void {
-    preferences = { ...preferences, ...encodePosition(point, viewport()) };
+    preferences = { ...preferences, ...encodePosition(point, viewport(), margin()) };
   }
   function place(target: Point, sizing: 'fit' | 'restore' | 'preserve'): void {
     const view = viewport();
+    const currentMargin = margin();
     width(view);
-    if (sizing !== 'preserve') style('--toolbox-max-height', String(viewportArea(view).height) + 'px');
+    if (sizing !== 'preserve') style('--toolbox-max-height', String(viewportArea(view, currentMargin).height) + 'px');
     const measured = size();
     // Restoring v2 must retain the saved origin even if content has grown since saving.
     const bounds = sizing === 'restore'
       ? { width: measured.width, height: Math.min(measured.height, TOOLBOX_LAYOUT.headerHeight + TOOLBOX_LAYOUT.compactToolsHeight) }
       : measured;
-    setPoint(sizing === 'preserve' ? target : clampPoint(target, bounds, view));
+    setPoint(sizing === 'preserve' ? target : clampPoint(target, bounds, view, currentMargin));
     availableHeight(view);
     rememberPosition();
   }
@@ -123,18 +127,19 @@ export function installFloatingContainer(dependencies: {
     const viewportChanged = lastViewport !== '' && lastViewport !== signature;
     lastViewport = signature;
     if (!placed) {
+      const currentMargin = margin();
       const target = pendingLegacy
         ? migrateLegacyPosition(pendingLegacy, view)
-        : decodePosition(pendingPlacement ?? preferences, view);
+        : decodePosition(pendingPlacement ?? preferences, view, currentMargin);
       placed = true;
       place(target, pendingLegacy ? 'fit' : 'restore');
-      if (pendingLegacy) sync.commit({ position: encodePosition(point, view) });
+      if (pendingLegacy) sync.commit({ position: encodePosition(point, view, currentMargin) });
       pendingLegacy = undefined;
       pendingPlacement = undefined;
     } else if (viewportChanged) {
       width(view);
       if (frozenHeight !== undefined) {
-        frozenHeight = Math.min(frozenHeight, viewportArea(view).height);
+        frozenHeight = Math.min(frozenHeight, viewportArea(view, margin()).height);
         style('--toolbox-drag-height', String(frozenHeight) + 'px');
       }
       place(point, frozenHeight !== undefined ? 'fit' : 'restore');
@@ -155,7 +160,7 @@ export function installFloatingContainer(dependencies: {
       style('--toolbox-drag-height', String(frozenHeight) + 'px');
     },
     moveTo(target) {
-      setPoint(clampPoint(target, size(), viewport()));
+      setPoint(clampPoint(target, size(), viewport(), margin()));
       availableHeight(viewport());
     },
     end(moved) {
@@ -183,7 +188,7 @@ export function installFloatingContainer(dependencies: {
     pendingLegacy = undefined;
     pendingPlacement = undefined;
     placed = host.isConnected;
-    place(decodePosition(preferences, viewport()), 'fit');
+    place(decodePosition(preferences, viewport(), margin()), 'fit');
     sync.commit({ reset: 'position', position: { x: preferences.x, y: preferences.y } });
     sync.setInteracting(false);
   }

@@ -1,5 +1,4 @@
 import { pageToolsTitle, readPageContext, type PageContext } from '../../platform/page-context';
-import { createAllowPasteView } from '../allow-paste/ui';
 import { createSegmentedControl } from '../floating-toolbox/segmented';
 import { createQuestionExtractView } from '../question-extract/ui';
 import { createQuickLookupView } from '../quick-lookup/ui';
@@ -13,14 +12,12 @@ export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceVi
   root.className = 'page-tools-workspace';
   const scene = readPageContext(document);
   if (dependencies.questionAnswer && (scene === 'homework' || scene === 'exam')) {
-    const paste = createAllowPasteView(dependencies, { inline: true });
     const answer = createQuestionAnswerView({
       answer: dependencies.questionAnswer,
       openSettings: dependencies.openSettings,
       setShellStatus: dependencies.setShellStatus,
       title: pageToolsTitle(scene),
       scene,
-      allowPasteView: paste,
     });
     root.append(answer.element);
     return {
@@ -33,12 +30,33 @@ export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceVi
     };
   }
 
-  const paste = createAllowPasteView(dependencies);
+  if (scene === 'chaoxing-home') {
+    const guide = document.createElement('p');
+    guide.className = 'cx-banner';
+    guide.dataset.kind = 'info';
+    guide.textContent = '当前为学习通首页。进入课程章节、作业、考试或思维阶梯后会自动切换对应功能；下方可直接快速查题。';
+    const lookup = createQuickLookupView({ openSettings: dependencies.openSettings });
+    root.append(guide, lookup.element);
+    const updateStatus = (settings: Settings | undefined) => {
+      if (!settings?.enabled) return;
+      dependencies.setShellStatus?.({ badge: '首页就绪', tone: 'neutral', detail: '快速查题可用', running: false });
+    };
+    return {
+      element: root,
+      update(settings: Settings | undefined, saving: boolean): void {
+        lookup.update(settings, saving);
+        updateStatus(settings);
+      },
+      updatePage(context: PageContext): void { root.setAttribute('aria-label', `${pageToolsTitle(context)}辅助工具`); },
+      dispose(): void { lookup.dispose(); root.remove(); },
+    };
+  }
+
   const extraction = createQuestionExtractView(dependencies);
   const lookup = createQuickLookupView({ openSettings: dependencies.openSettings });
   const extractPanel = document.createElement('div');
   extractPanel.className = 'cx-tab-panel';
-  extractPanel.append(paste.element, extraction.element);
+  extractPanel.append(extraction.element);
   const lookupPanel = document.createElement('div');
   lookupPanel.className = 'cx-tab-panel';
   lookupPanel.append(lookup.element);
@@ -54,7 +72,6 @@ export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceVi
   return {
     element: root,
     update(settings: Settings | undefined, saving: boolean): void {
-      paste.update(settings, saving);
       extraction.update(settings, saving);
       lookup.update(settings, saving);
     },
@@ -63,6 +80,6 @@ export function createPageToolsView(dependencies: WorkspaceContext): WorkspaceVi
       if (section === 'lookup') segmented.select('lookup');
       else if (section === 'extract') segmented.select('extract');
     },
-    dispose(): void { segmented.dispose(); paste.dispose(); extraction.dispose(); lookup.dispose(); root.remove(); },
+    dispose(): void { segmented.dispose(); extraction.dispose(); lookup.dispose(); root.remove(); },
   };
 }

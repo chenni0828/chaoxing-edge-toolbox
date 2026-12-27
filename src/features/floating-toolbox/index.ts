@@ -14,6 +14,7 @@ import { TOOLBOX_LAYOUT } from './layout';
 import { installFloatingContainer } from './container';
 import { normalizeToolboxView, type ToolboxView, type ToolboxViewRequest, type UiSnapshot, type UiUpdate, type UiWriteResult } from './preferences';
 import { toolboxStyles } from './styles';
+import { PROJECT_HOMEPAGE_URL, PROJECT_NAME, PROJECT_SLUG } from '../update-check/types';
 
 export interface FloatingPanelDependencies {
   getSettings(): Settings | undefined;
@@ -88,7 +89,7 @@ export function installFloatingPanel(dependencies: FloatingPanelDependencies): F
           <div class="cx-banner cx-paused-banner" data-kind="warning" data-paused-banner hidden><span>工具箱已暂停，开启后恢复当前页功能。</span><button class="button compact primary" data-action="enable-master" type="button">立即启用</button></div>
           <div data-workspaces></div>
           <p class="shell-message" role="status" aria-live="polite" hidden></p>
-          <footer class="footer"><div class="footer-meta"><span class="footer-version"></span><p class="privacy-note">题目与回答仅保留在本页内存。</p></div><button class="icon-button" data-action="reset" type="button" title="复位位置" aria-label="复位工具箱位置">${icon('reset', 14)}</button></footer>
+          <footer class="footer"><div class="footer-meta"><div class="footer-brand-row"><a class="footer-brand" href="${PROJECT_HOMEPAGE_URL}" target="_blank" rel="noopener noreferrer" title="打开 ${PROJECT_SLUG} GitHub 首页">${icon('github', 11)}<span>${PROJECT_SLUG}</span></a><span class="footer-version"></span></div><p class="privacy-note">题目与回答仅保留在本页内存。</p></div><button class="icon-button" data-action="reset" type="button" title="复位位置" aria-label="复位工具箱位置">${icon('reset', 14)}</button></footer>
         </div>
         <div class="mini"><p class="mini-notice" role="status" aria-live="polite" hidden></p></div>
       </div>
@@ -121,9 +122,9 @@ export function installFloatingPanel(dependencies: FloatingPanelDependencies): F
   const footerVersion = find<HTMLElement>('.footer-version');
   const privacyNote = find('.privacy-note');
   headerPlatform.textContent = platform.label;
-  find('.panel').setAttribute('aria-label', `学习工具箱 · ${platform.label}`);
+  find('.panel').setAttribute('aria-label', `${PROJECT_NAME} · ${platform.label}`);
   footerVersion.textContent = `v${dependencies.version}`;
-  footerVersion.title = `当前版本 v${dependencies.version}`;
+  footerVersion.title = `${PROJECT_NAME} (${PROJECT_SLUG}) v${dependencies.version}`;
 
   let settings = dependencies.getSettings();
   let minimized = true;
@@ -151,8 +152,6 @@ export function installFloatingPanel(dependencies: FloatingPanelDependencies): F
   function syncCompactIndicator(label: string, tone: string, running: boolean): void {
     compactDot.dataset.tone = tone;
     compactDot.dataset.running = String(running);
-    dot.dataset.tone = tone;
-    dot.dataset.running = String(running);
     dot.title = `点击恢复工具箱（${label}）· 拖动调整位置`;
   }
 
@@ -262,8 +261,14 @@ export function installFloatingPanel(dependencies: FloatingPanelDependencies): F
     const modeChanged = renderedMinimized !== undefined && renderedMinimized !== minimized;
     const viewChanged = renderedView !== activeView;
     const sceneTitle = currentSceneTitle();
-    headerTitle.textContent = sceneTitle;
-    headerTitle.title = `${sceneTitle} · ${platform.label} v${dependencies.version}`;
+    headerTitle.textContent = minimized
+      ? (pageContext === 'chaoxing-home' ? PROJECT_NAME : sceneTitle)
+      : PROJECT_NAME;
+    headerTitle.title = `${PROJECT_NAME} (${PROJECT_SLUG}) · ${sceneTitle} · v${dependencies.version}`;
+    headerPlatform.textContent = pageContext === 'chaoxing-home'
+      ? '学习通首页'
+      : zjooc ? `浙学 · ${sceneTitle}` : sceneTitle;
+    headerPlatform.title = `${platform.label} · ${sceneTitle}`;
     statusBar.hidden = minimized;
     body.hidden = minimized;
     mini.hidden = !minimized;

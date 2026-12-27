@@ -3,10 +3,10 @@ import { isChapterStudyUrl } from '../features/chapter-study/adapters/chapter';
 import { hasZjoocQuestionPage, hasZjoocReviewPage, ZJOOC_QUESTION_PAGE_MARKERS } from '../features/question-answer/adapters/zjooc';
 import { isPlatformUrl } from '../shared/sites';
 
-export type PageContext = 'chapter' | 'homework' | 'exam' | 'think-ladder' | 'zjooc-test' | 'zjooc-review' | 'generic';
+export type PageContext = 'chapter' | 'homework' | 'exam' | 'think-ladder' | 'chaoxing-home' | 'zjooc-test' | 'zjooc-review' | 'generic';
 
-const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #submitTest, #realApp, #chatScroll, .questionLi, input[name="workAnswerId"], iframe';
-const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'submitTest', 'realApp', 'chatScroll']);
+const PAGE_MARKERS = '#coursetree, #fanyaMarking, #submitForm, #submitTest, #realApp, #chatScroll, #spaceLeftContainer, .questionLi, input[name="workAnswerId"], iframe';
+const PAGE_IDS = new Set(['coursetree', 'fanyaMarking', 'submitForm', 'submitTest', 'realApp', 'chatScroll', 'spaceLeftContainer']);
 
 function isEditorContent(element: Element): boolean {
   return Boolean(element.closest('.edui-editor-iframeholder'));
@@ -64,11 +64,26 @@ export function isExamUrl(value: string): boolean {
   catch { return false; }
 }
 
+export function isChaoxingHomeUrl(value: string): boolean {
+  if (!isPlatformUrl(value, 'chaoxing')) return false;
+  try {
+    const url = new URL(value);
+    if (!/^(?:i|v\d+)\.chaoxing\.com$/i.test(url.hostname)) return false;
+    return /^\/(?:$|base(?:\/(?:index(?:New)?)?)?$|space(?:\/|$))/i.test(url.pathname);
+  } catch { return false; }
+}
+
+function isChaoxingHomeDocument(doc: Document): boolean {
+  return Boolean(doc.querySelector('#spaceLeftContainer') && doc.querySelector('iframe#frame_content'))
+    || Boolean(doc.body?.className && /\bspace-v\d+\b/.test(doc.body.className) && doc.querySelector('.menu-list-ul'));
+}
+
 export function pageContextFromUrl(value: string): PageContext {
   if (isChapterStudyUrl(value)) return 'chapter';
   if (isThinkLadderUrl(value)) return 'think-ladder';
   if (isExamUrl(value)) return 'exam';
   if (isHomeworkUrl(value)) return 'homework';
+  if (isChaoxingHomeUrl(value)) return 'chaoxing-home';
   return 'generic';
 }
 
@@ -84,7 +99,7 @@ export function readPageContext(doc: Document): PageContext {
     visited.add(current);
     const href = current.location?.href ?? current.URL;
     const route = pageContextFromUrl(href);
-    if (route !== 'generic') return route;
+    if (route !== 'generic' && route !== 'chaoxing-home') return route;
     // The chapter shell owns embedded work routes, including its chapter quiz.
     if (current.querySelector('#coursetree') && current.querySelector('iframe#iframe')) return 'chapter';
     const workForm = current.querySelector<HTMLFormElement>('form#submitForm, form#submitTest');
@@ -98,16 +113,17 @@ export function readPageContext(doc: Document): PageContext {
         try {
           const url = new URL(src, current.baseURI).href;
           const frameRoute = pageContextFromUrl(url);
-          if (frameRoute !== 'generic') return frameRoute;
+          if (frameRoute !== 'generic' && frameRoute !== 'chaoxing-home') return frameRoute;
         } catch { /* An unloaded or malformed frame is not a page classification. */ }
       }
       try {
         if (frame.contentDocument) {
           const context = inspect(frame.contentDocument, depth + 1);
-          if (context !== 'generic') return context;
+          if (context !== 'generic' && context !== 'chaoxing-home') return context;
         }
       } catch { /* Cross-origin frames are classified by known src routes only. */ }
     }
+    if (depth === 0 && (route === 'chaoxing-home' || isChaoxingHomeDocument(current))) return 'chaoxing-home';
     return 'generic';
   }
   return inspect(doc, 0);
@@ -115,8 +131,8 @@ export function readPageContext(doc: Document): PageContext {
 
 export function pageToolsTitle(context: PageContext): string {
   return context === 'chapter' ? '章节学习' : context === 'exam' ? '考试' : context === 'homework' ? '作业'
-    : context === 'think-ladder' ? '思维阶梯' : context === 'zjooc-test' ? '阶段测试'
-      : context === 'zjooc-review' ? '批阅题库' : '页面工具';
+    : context === 'think-ladder' ? '思维阶梯' : context === 'chaoxing-home' ? '学习通首页'
+      : context === 'zjooc-test' ? '阶段测试' : context === 'zjooc-review' ? '批阅题库' : '页面工具';
 }
 
 /** Reclassify late page/frame content; callers decide whether navigation may change. */

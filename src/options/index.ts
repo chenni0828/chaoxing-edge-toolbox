@@ -3,6 +3,7 @@ import { mountApiSettings } from '../features/api-settings/ui';
 import { mountAppearanceSettings } from '../features/floating-toolbox/appearance-ui';
 import { mountToolboxSettings } from '../features/toolbox-settings/ui';
 import { mountUpdateCheck } from '../features/update-check/ui';
+import { PROJECT_HOMEPAGE_URL, PROJECT_SLUG } from '../features/update-check/types';
 import { icon } from '../features/floating-toolbox/icons';
 import { mountStudyNotificationSettings } from '../features/chapter-study/notification-settings';
 import { mountQuestionBankSettings } from '../features/question-bank/ui';
@@ -16,6 +17,16 @@ const brand = document.querySelector('.brand-mark');
 if (brand) brand.innerHTML = icon('logo', 36);
 const version = document.getElementById('version');
 if (version) version.textContent = `v${chrome.runtime.getManifest().version}`;
+const githubLink = document.getElementById('github-homepage') as HTMLAnchorElement | null;
+if (githubLink) {
+  githubLink.href = PROJECT_HOMEPAGE_URL;
+  githubLink.innerHTML = `${icon('github', 14)}<span>GitHub 首页</span>`;
+}
+const footerGithub = document.getElementById('footer-github') as HTMLAnchorElement | null;
+if (footerGithub) {
+  footerGithub.href = PROJECT_HOMEPAGE_URL;
+  footerGithub.textContent = `GitHub 首页 (${PROJECT_SLUG})`;
+}
 const updateRoot = document.getElementById('settings-update');
 if (updateRoot) cleanups.push(mountUpdateCheck(updateRoot));
 

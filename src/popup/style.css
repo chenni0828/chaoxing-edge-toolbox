@@ -16,6 +16,7 @@ header { display: flex; align-items: center; gap: 10px; padding: 12px; backgroun
 .brand-copy { flex: 1; min-width: 0; }
 h1 { color: var(--text-title); font-size: 14px; line-height: 1.5; }
 .brand-copy p { color: var(--text-muted); font-size: 11px; }
+.brand-copy .project-slug { color: var(--primary-hover); font-family: Consolas, monospace; font-weight: 500; }
 .settings-link { flex: 0 0 auto; min-height: var(--control-height); padding: 6px 10px; border: 1px solid var(--border-inner); border-radius: var(--radius-sm); background: var(--surface); color: var(--primary); font-size: 12px; font-weight: 500; }
 .settings-link:hover { background: var(--tint-bg); border-color: var(--tint-border); }
 
@@ -48,5 +49,7 @@ main { padding: 12px; }
 
 .footnote { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-inner); color: var(--text-muted); font-size: 11px; line-height: 1.65; }
 .footnote .version { font-family: Consolas, monospace; }
+.footnote a { color: var(--primary); text-decoration: none; font-weight: 500; }
+.footnote a:hover { color: var(--primary-hover); text-decoration: underline; text-underline-offset: 2px; }
 button { transition: background-color 140ms, color 140ms, border-color 140ms, box-shadow 140ms; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }

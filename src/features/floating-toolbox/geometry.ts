@@ -6,11 +6,11 @@ export interface Size { width: number; height: number }
 export interface Viewport extends Size { left?: number; top?: number }
 
 /** Position is the visible card origin, normalized independently of its size. */
-export function viewportArea(viewport: Viewport) {
+export function viewportArea(viewport: Viewport, margin: number = TOOLBOX_LAYOUT.viewportMargin) {
   const width = Math.max(0, viewport.width);
   const height = Math.max(0, viewport.height);
-  const marginX = Math.min(TOOLBOX_LAYOUT.viewportMargin, width / 2);
-  const marginY = Math.min(TOOLBOX_LAYOUT.viewportMargin, height / 2);
+  const marginX = Math.min(margin, width / 2);
+  const marginY = Math.min(margin, height / 2);
   return {
     left: (viewport.left ?? 0) + marginX,
     top: (viewport.top ?? 0) + marginY,
@@ -19,21 +19,21 @@ export function viewportArea(viewport: Viewport) {
   };
 }
 
-export function clampPoint(point: Point, size: Size, viewport: Viewport): Point {
-  const area = viewportArea(viewport);
+export function clampPoint(point: Point, size: Size, viewport: Viewport, margin: number = TOOLBOX_LAYOUT.viewportMargin): Point {
+  const area = viewportArea(viewport, margin);
   return {
     x: Math.max(area.left, Math.min(point.x, area.left + Math.max(0, area.width - size.width))),
     y: Math.max(area.top, Math.min(point.y, area.top + Math.max(0, area.height - size.height))),
   };
 }
 
-export function decodePosition(position: Point, viewport: Viewport): Point {
-  const area = viewportArea(viewport);
+export function decodePosition(position: Point, viewport: Viewport, margin: number = TOOLBOX_LAYOUT.viewportMargin): Point {
+  const area = viewportArea(viewport, margin);
   return { x: area.left + position.x * area.width, y: area.top + position.y * area.height };
 }
 
-export function encodePosition(position: Point, viewport: Viewport): Point {
-  const area = viewportArea(viewport);
+export function encodePosition(position: Point, viewport: Viewport, margin: number = TOOLBOX_LAYOUT.viewportMargin): Point {
+  const area = viewportArea(viewport, margin);
   const unit = (value: number) => Math.max(0, Math.min(1, value));
   return {
     x: area.width === 0 ? 0 : unit((position.x - area.left) / area.width),

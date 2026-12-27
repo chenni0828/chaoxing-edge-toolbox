@@ -1,4 +1,7 @@
+export const PROJECT_NAME = '学习工具箱';
+export const PROJECT_SLUG = 'chaoxing-edge-toolbox';
 export const UPDATE_REPOSITORY = 'chenni0828/chaoxing-edge-toolbox';
+export const PROJECT_HOMEPAGE_URL = `https://github.com/${UPDATE_REPOSITORY}`;
 export const UPDATE_API_ORIGIN = 'https://api.github.com';
 export const UPDATE_STORAGE_KEY = 'toolbox.update-check.v2';
 
