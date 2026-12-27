@@ -3,21 +3,26 @@ import type { ApplicableAnswer, PreparedQuestion } from '../question-answer/type
 export const STUDY_RATES = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.5, 4, 6, 8, 16] as const;
 export const STUDY_SETTINGS_KEY = 'toolbox.chapter-study.v1';
 export type StudyStartMode = 'first-unfinished' | 'current-forward';
+export type StudyAdvanceMode = 'auto-next' | 'pause-after-chapter';
 export type StudyVideoQuiz = 'random' | 'ignore' | 'answer';
 export type StudyAnswerFinish = 'save' | 'submit' | 'stay';
 export interface StudyPreferences {
   version: 1; startMode: StudyStartMode; playbackRate: number; muted: boolean; videoQuiz: StudyVideoQuiz; autoResume: boolean;
   chapterAnswer?: boolean; chapterAnswerFinish?: StudyAnswerFinish; chapterAnswerSkipUnknown?: boolean;
+  advanceMode?: StudyAdvanceMode;
+  enableMedia?: boolean; enableCourseware?: boolean; enableHyperlink?: boolean;
 }
 export function defaultStudyPreferences(): StudyPreferences {
   return { version: 1, startMode: 'first-unfinished', playbackRate: 1, muted: true, videoQuiz: 'random', autoResume: true,
-    chapterAnswer: true, chapterAnswerFinish: 'save', chapterAnswerSkipUnknown: true };
+    chapterAnswer: true, chapterAnswerFinish: 'save', chapterAnswerSkipUnknown: true,
+    advanceMode: 'auto-next', enableMedia: true, enableCourseware: true, enableHyperlink: true };
 }
 export function normalizeStudyPreferences(value: unknown): StudyPreferences {
   const result = defaultStudyPreferences();
   if (!value || typeof value !== 'object') return result;
   const input = value as Partial<StudyPreferences>;
   if (input.startMode === 'current-forward') result.startMode = input.startMode;
+  if (input.advanceMode === 'pause-after-chapter') result.advanceMode = input.advanceMode;
   if (typeof input.playbackRate === 'number' && STUDY_RATES.some(rate => rate === input.playbackRate)) result.playbackRate = input.playbackRate;
   if (typeof input.muted === 'boolean') result.muted = input.muted;
   if (input.videoQuiz === 'ignore' || input.videoQuiz === 'answer') result.videoQuiz = input.videoQuiz;
@@ -25,6 +30,9 @@ export function normalizeStudyPreferences(value: unknown): StudyPreferences {
   if (typeof input.chapterAnswer === 'boolean') result.chapterAnswer = input.chapterAnswer;
   if (typeof input.chapterAnswerSkipUnknown === 'boolean') result.chapterAnswerSkipUnknown = input.chapterAnswerSkipUnknown;
   if (input.chapterAnswerFinish === 'submit' || input.chapterAnswerFinish === 'stay') result.chapterAnswerFinish = input.chapterAnswerFinish;
+  if (typeof input.enableMedia === 'boolean') result.enableMedia = input.enableMedia;
+  if (typeof input.enableCourseware === 'boolean') result.enableCourseware = input.enableCourseware;
+  if (typeof input.enableHyperlink === 'boolean') result.enableHyperlink = input.enableHyperlink;
   return result;
 }
 export type StudyTaskType = 'video' | 'courseware' | 'audio-ppt' | 'book' | 'hyperlink' | 'chapter-test';

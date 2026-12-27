@@ -1,12 +1,13 @@
-import type { WorkspaceContext, WorkspaceView } from '../workspace-registry';
+import type { ShellStatusTone, WorkspaceContext, WorkspaceView } from '../workspace-registry';
 import { isFeatureEnabled, type Settings } from '../toolbox-settings/types';
 import { answerSourceNotice, planAnswerSource } from '../question-answer/source-status';
 import type { SettingsSection } from '../../platform/settings-navigation';
+import { createSegmentedControl } from '../floating-toolbox/segmented';
 import { STUDY_RATES, type StudyPhase, type StudyPreferences, type StudyTaskType } from './types';
 import { readNotificationSettings, subscribeNotificationSettings, writeNotificationSettings } from './notification-client';
 import type { StudyNotificationSettings } from './notifications';
 import { createQuestionAnswerView } from '../question-answer/ui';
-import { createSceneToolsView } from '../page-tools/ui';
+import { createAllowPasteView } from '../allow-paste/ui';
 
 const phaseLabels: Record<StudyPhase, string> = {
   disabled: '未启用', unsupported: '暂不支持', waiting: '等待页面', running: '学习中',
@@ -19,6 +20,14 @@ const taskLabels: Record<StudyTaskType, string> = {
   book: '书籍阅读', hyperlink: '链接阅读', 'chapter-test': '章节测验',
 };
 
+function phaseTone(phase: StudyPhase, enabled: boolean): ShellStatusTone {
+  if (!enabled) return 'warning';
+  if (phase === 'error') return 'error';
+  if (phase === 'running' || phase === 'confirming' || phase === 'recovering' || phase === 'complete') return 'active';
+  if (phase === 'verification' || phase === 'manual-play' || phase === 'video-quiz' || phase === 'draft-review' || phase === 'paused') return 'warning';
+  return 'neutral';
+}
+
 /** The view renders public controller state; all playback and navigation belong to the feature controller. */
 export function createChapterStudyView(context: WorkspaceContext): WorkspaceView {
   const controller = context.study;
@@ -29,62 +38,163 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   function manualAnswerOnly(): boolean {
     return !settings?.features['chapter-study'] || !(state.preferences.chapterAnswer ?? true);
   }
+
   const listeners = new AbortController();
   const { signal } = listeners;
   const root = document.createElement('section');
   root.className = 'feature-view chapter-study-view';
   root.setAttribute('aria-label', '章节学习');
-  root.innerHTML = `
-    <div class="study-heading"><h3 class="section-title">章节学习</h3><span class="phase-badge study-phase"></span><label class="switch-label study-enable"><span>启用</span><input type="checkbox" role="switch" class="switch" aria-label="启用章节学习" aria-describedby="cx-study-enable-help" disabled></label></div>
-    <details class="study-playback" open><summary>播放设置</summary><fieldset class="study-preferences" aria-label="播放设置">
-      <div class="study-media-settings"><label class="study-field" for="cx-study-rate"><span>播放倍速</span><select id="cx-study-rate"></select></label><label class="switch-label study-muted"><span>静音播放</span><input type="checkbox" role="switch" class="switch" data-study-muted aria-label="静音播放"></label><label class="switch-label study-muted"><span>自动续播</span><input type="checkbox" role="switch" class="switch" data-study-auto-resume aria-label="自动续播"></label></div>
-      <p class="study-rate-warning" id="cx-study-rate-warning" role="status" aria-live="polite" aria-atomic="true" hidden></p>
-      <p class="study-preference-feedback" role="status" aria-live="polite" hidden></p>
-    </fieldset></details>
-    <div class="study-answer-source" hidden><label class="study-field" for="cx-study-answer-source"><span>章节测验来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label><p class="answer-config-status" role="status" aria-live="polite"></p><div class="study-actions"><button class="button" type="button" data-study-answer-settings="api">AI 设置</button><button class="button" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button" type="button" data-study-answer-settings="features">功能设置</button><button class="button" type="button" data-study-answer-recheck hidden>重新检查</button></div></div>
-    <div class="study-progress">
-      <p class="study-chapter"></p><p class="study-task"></p>
-      <p class="study-message" role="status" aria-live="polite" aria-atomic="true"></p>
-      <div class="study-progress-footer"><p class="study-count"></p><div class="study-actions"><button class="button primary" type="button" data-study-action="start">开始学习</button><button class="button" type="button" data-study-action="stop" hidden>暂停</button></div></div>
+
+  // Persistent Hero Control Card
+  const hero = document.createElement('div');
+  hero.className = 'cx-hero study-progress';
+  hero.innerHTML = `
+    <div class="cx-hero-copy">
+      <p class="cx-hero-title study-chapter">等待识别当前章节</p>
+      <p class="cx-hero-sub study-meta"></p>
     </div>
-    <div class="study-quiz-controls">
-      <label class="study-field" for="cx-study-chapter-answer-finish"><span>测验完成后</span><select id="cx-study-chapter-answer-finish" aria-describedby="cx-study-chapter-answer-help cx-study-submit-reminder"><option value="save">暂时保存并继续（默认）</option><option value="submit">全部填好后提交并继续</option><option value="stay">停留检查</option></select></label>
-      <label class="switch-label"><span>跳过无法识别的题目</span><input type="checkbox" role="switch" class="switch" data-study-skip-unknown aria-describedby="cx-study-chapter-answer-help"></label>
-      <p class="study-quiz-reminder" id="cx-study-submit-reminder" role="note" hidden></p>
+    <p class="cx-banner study-message" role="status" aria-live="polite" aria-atomic="true"></p>
+    <div class="cx-hero-actions study-actions">
+      <button class="button primary" type="button" data-study-action="start">开始学习</button>
+      <button class="button primary" type="button" data-study-action="enable-feature" hidden>启用章节学习</button>
+      <button class="button" type="button" data-study-action="stop" hidden>暂停</button>
     </div>
-    <div class="study-question-paper" hidden></div>
-    <details class="study-more"><summary>更多设置</summary><div class="study-more-content">
-      <label class="switch-label"><span>章节测验自动答题</span><input type="checkbox" role="switch" class="switch" data-study-chapter-answer aria-label="章节测验自动答题" aria-describedby="cx-study-chapter-answer-help"></label>
-      <p class="study-field-help" id="cx-study-chapter-answer-help">开启跳过会保留难题供回访。关闭时按当前来源尽力补答，仍有空题就留页。停留检查由你决定何时保存或提交。</p>
-      <div class="study-preference-grid">
-        <label class="study-field" for="cx-study-start-mode"><span>学习起点</span><select id="cx-study-start-mode"><option value="first-unfinished">首个未完成任务点</option><option value="current-forward">从当前章节向后</option></select></label>
-        <label class="study-field" for="cx-study-video-quiz"><span>视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机答题</option><option value="answer">AI 答题，答错后随机</option><option value="ignore">忽略</option></select></label>
-      </div>
-      <p class="study-field-help" id="cx-study-quiz-help">视频内题目设置从下一个视频生效。</p>
-      <div class="study-notifications"><label class="switch-label"><span>需要处理时通知我</span><input type="checkbox" role="switch" class="switch" data-study-notifications aria-label="需要处理时通知我" aria-describedby="cx-study-notification-help" disabled></label><button class="button" type="button" data-study-notification-settings>通知设置</button></div>
-      <p class="study-field-help" id="cx-study-notification-help" role="status" aria-live="polite">系统通知默认关闭，工具箱内的提示始终显示。</p>
-      <p class="study-field-help" id="cx-study-enable-help">启用后进入章节详情自动学习，可随时暂停。</p>
-      <p class="study-field-help study-boundary">章节测验按上述设置处理，草稿保存不代表任务点完成；完成情况以平台状态为准。播放受阻时按页面提示处理。</p>
-    </div></details>
-    <details class="study-skipped" hidden><summary></summary><ul></ul></details>
   `;
+
+  // Source warning banner
+  const sourceBanner = document.createElement('div');
+  sourceBanner.className = 'cx-banner';
+  sourceBanner.dataset.kind = 'warning';
+  sourceBanner.hidden = true;
+  sourceBanner.innerHTML = '<span></span><button class="text-button" type="button" data-study-open-settings>去设置</button>';
+
+  // Tab 1: Progress & Playback
+  const studyPanel = document.createElement('div');
+  studyPanel.className = 'cx-tab-panel';
+  studyPanel.innerHTML = `
+    <section class="cx-card study-playback" aria-label="播放设置">
+      <h4 class="cx-group-title">播放控制</h4>
+      <label class="cx-form-row" for="cx-study-rate"><span><span class="setting-title">播放倍速</span></span><select id="cx-study-rate"></select></label>
+      <hr class="cx-divider">
+      <label class="cx-form-row"><span><span class="setting-title">静音播放</span></span><input type="checkbox" role="switch" class="switch" data-study-muted aria-label="静音播放"></label>
+      <hr class="cx-divider">
+      <label class="cx-form-row"><span><span class="setting-title">自动续播</span><p class="description">暂停或切换时自动继续播放。</p></span><input type="checkbox" role="switch" class="switch" data-study-auto-resume aria-label="自动续播"></label>
+      <p class="cx-banner study-rate-warning" id="cx-study-rate-warning" data-kind="warning" role="status" aria-live="polite" aria-atomic="true" hidden></p>
+      <p class="study-preference-feedback" role="status" aria-live="polite" hidden></p>
+    </section>
+    <details class="cx-disclosure study-skipped" hidden><summary></summary><div class="cx-disclosure-body"><ul></ul></div></details>
+  `;
+
+  // Tab 2: Embedded Chapter Quiz
+  const quizPanel = document.createElement('div');
+  quizPanel.className = 'cx-tab-panel study-question-paper';
+  const answerView = context.questionAnswer ? createQuestionAnswerView({
+    answer: context.questionAnswer,
+    openSettings: context.openSettings,
+    title: '章节测验 · 题目与答案',
+    scene: 'chapter-test',
+    embedded: true,
+    showRunActions: manualAnswerOnly,
+    canRun: () => !state.running,
+  }) : undefined;
+  if (answerView) quizPanel.append(answerView.element);
+
+  // Tab 3: Settings (proper parent-child hierarchy, zero DOM reparenting)
+  const settingsPanel = document.createElement('div');
+  settingsPanel.className = 'cx-tab-panel';
+  settingsPanel.innerHTML = `
+    <section class="cx-card">
+      <label class="cx-form-row study-enable">
+        <div><div class="setting-title">进页自动开始章节学习</div><p class="description" id="cx-study-enable-help">启用后进入章节详情自动学习，可随时暂停。</p></div>
+        <input type="checkbox" role="switch" class="switch" aria-label="启用章节学习" aria-describedby="cx-study-enable-help" disabled>
+      </label>
+    </section>
+    <section class="cx-card study-quiz-settings">
+      <h4 class="cx-group-title">章节测验策略</h4>
+      <label class="cx-form-row">
+        <div><div class="setting-title">章节测验自动答题</div><p class="description">刷课遇到章节测验时按以下策略自动处理。</p></div>
+        <input type="checkbox" role="switch" class="switch" data-study-chapter-answer aria-label="章节测验自动答题" aria-describedby="cx-study-chapter-answer-help">
+      </label>
+      <hr class="cx-divider">
+      <div class="study-answer-source">
+        <label class="cx-form-stack" for="cx-study-answer-source"><span class="setting-title">答案来源</span><select id="cx-study-answer-source"><option value="" disabled>请选择答题来源</option><option value="prefer-bank">言溪优先，AI 补充</option><option value="bank">仅言溪</option><option value="ai">仅 AI</option></select></label>
+        <p class="cx-banner study-source-status" role="status" aria-live="polite"></p>
+        <div class="study-source-actions"><button class="button compact" type="button" data-study-answer-settings="question-bank">言溪设置</button><button class="button compact" type="button" data-study-answer-settings="api">AI 设置</button><button class="button compact" type="button" data-study-answer-settings="features">功能设置</button><button class="button compact" type="button" data-study-answer-recheck hidden>重新检查</button></div>
+      </div>
+      <hr class="cx-divider">
+      <label class="cx-form-stack" for="cx-study-chapter-answer-finish"><span class="setting-title">测验完成后</span><select id="cx-study-chapter-answer-finish" aria-describedby="cx-study-chapter-answer-help cx-study-submit-reminder"><option value="save">暂时保存并继续（默认）</option><option value="submit">全部填好后提交并继续</option><option value="stay">停留检查</option></select></label>
+      <label class="cx-form-row"><span><span class="setting-title">跳过无法识别的题目</span></span><input type="checkbox" role="switch" class="switch" data-study-skip-unknown aria-describedby="cx-study-chapter-answer-help"></label>
+      <p class="cx-banner study-quiz-reminder" id="cx-study-submit-reminder" data-kind="warning" role="note" hidden></p>
+      <p class="editor-hint" id="cx-study-chapter-answer-help">开启跳过会保留难题供回访；关闭则尽力补答，仍有空题就留页。停留检查由你决定保存或提交。</p>
+    </section>
+    <section class="cx-card study-flow-settings">
+      <h4 class="cx-group-title">流程与通知</h4>
+      <label class="cx-form-stack" for="cx-study-start-mode"><span class="setting-title">学习起点</span><select id="cx-study-start-mode"><option value="first-unfinished">首个未完成任务点</option><option value="current-forward">从当前章节向后</option></select></label>
+      <label class="cx-form-stack" for="cx-study-advance-mode"><span class="setting-title">本节完成后</span><select id="cx-study-advance-mode"><option value="auto-next">自动进入下一未完成章节</option><option value="pause-after-chapter">暂停等待手动切节</option></select></label>
+      <label class="cx-form-stack" for="cx-study-video-quiz"><span class="setting-title">视频内题目</span><select id="cx-study-video-quiz" aria-describedby="cx-study-quiz-help"><option value="random">随机答题</option><option value="answer">AI 答题，答错后随机</option><option value="ignore">忽略</option></select></label>
+      <p class="editor-hint" id="cx-study-quiz-help">视频内题目设置从下一个视频生效。</p>
+      <hr class="cx-divider">
+      <div class="study-notifications">
+        <label class="cx-form-row"><span><span class="setting-title">需要处理时通知我</span></span><input type="checkbox" role="switch" class="switch" data-study-notifications aria-label="需要处理时通知我" aria-describedby="cx-study-notification-help" disabled></label>
+        <button class="button compact" type="button" data-study-notification-settings>通知设置</button>
+      </div>
+      <p class="editor-hint" id="cx-study-notification-help" role="status" aria-live="polite">系统通知默认关闭，工具箱内的提示始终显示。</p>
+    </section>
+    <details class="cx-disclosure study-task-scope">
+      <summary>任务类型范围</summary>
+      <div class="cx-disclosure-body">
+        <label class="cx-form-row"><span><span class="setting-title">视频 / 音频</span></span><input type="checkbox" role="switch" class="switch" data-study-enable-media aria-label="自动学习视频与音频"></label>
+        <hr class="cx-divider">
+        <label class="cx-form-row"><span><span class="setting-title">课件 / PDF / 书籍</span></span><input type="checkbox" role="switch" class="switch" data-study-enable-courseware aria-label="自动学习课件与书籍"></label>
+        <hr class="cx-divider">
+        <label class="cx-form-row"><span><span class="setting-title">链接阅读</span></span><input type="checkbox" role="switch" class="switch" data-study-enable-hyperlink aria-label="自动完成链接阅读"></label>
+        <p class="editor-hint">关闭的任务类型会自动跳过并记入跳过清单；章节测验由上方测验策略单独控制。</p>
+      </div>
+    </details>
+    <p class="editor-hint study-boundary">章节测验按上述设置处理，草稿保存不代表任务点完成；完成情况以平台状态为准。播放受阻时按页面提示处理。</p>
+  `;
+
+  const pasteView = createAllowPasteView(context, { inline: true });
+  const flowSettings = settingsPanel.querySelector<HTMLElement>('.study-flow-settings')!;
+  const pasteDivider = document.createElement('hr');
+  pasteDivider.className = 'cx-divider';
+  flowSettings.append(pasteDivider, pasteView.element);
+
+  const segmented = createSegmentedControl({
+    ariaLabel: '章节学习视图切换',
+    tabs: [
+      { id: 'study', label: '进度 · 播放', panel: studyPanel },
+      { id: 'quiz', label: '测验', panel: quizPanel },
+      { id: 'settings', label: '设置', panel: settingsPanel },
+    ],
+    initial: 'study',
+    onChange() { render(); },
+  });
+  segmented.setVisible('quiz', false);
+
+  root.append(hero, sourceBanner, segmented.element, studyPanel, quizPanel, settingsPanel);
+
   function element<T extends HTMLElement>(selector: string): T {
     const found = root.querySelector<T>(selector);
     if (!found) throw new Error(`Missing study UI element: ${selector}`);
     return found;
   }
-  const phase = element<HTMLElement>('.study-phase');
-  const playback = element<HTMLDetailsElement>('.study-playback');
-  const moreContent = element<HTMLElement>('.study-more-content');
-  const studyProgress = element<HTMLElement>('.study-progress');
-  const paper = element<HTMLElement>('.study-question-paper');
-  const answerView = context.questionAnswer ? createQuestionAnswerView({ answer: context.questionAnswer, openSettings: context.openSettings,
-    title: '章节测验 · 题目与答案', embedded: true, showRunActions: manualAnswerOnly, canRun: () => !state.running }) : undefined;
-  if (answerView) paper.append(answerView.element);
-  const tools = createSceneToolsView(context, { includeExtraction: !answerView });
-  moreContent.append(tools.element);
+
+  const chapter = element<HTMLElement>('.study-chapter');
+  const meta = element<HTMLElement>('.study-meta');
+  const message = element<HTMLElement>('.study-message');
+  const start = element<HTMLButtonElement>('[data-study-action="start"]');
+  const enableFeatureButton = element<HTMLButtonElement>('[data-study-action="enable-feature"]');
+  const stop = element<HTMLButtonElement>('[data-study-action="stop"]');
+  const sourceBannerText = sourceBanner.querySelector<HTMLElement>('span')!;
+  const openSettingsTab = sourceBanner.querySelector<HTMLButtonElement>('[data-study-open-settings]')!;
+
   const enable = element<HTMLInputElement>('.study-enable input');
   const mode = element<HTMLSelectElement>('#cx-study-start-mode');
+  const advanceMode = element<HTMLSelectElement>('#cx-study-advance-mode');
+  const enableMedia = element<HTMLInputElement>('[data-study-enable-media]');
+  const enableCourseware = element<HTMLInputElement>('[data-study-enable-courseware]');
+  const enableHyperlink = element<HTMLInputElement>('[data-study-enable-hyperlink]');
   const videoQuiz = element<HTMLSelectElement>('#cx-study-video-quiz');
   const rate = element<HTMLSelectElement>('#cx-study-rate');
   const rateWarning = element<HTMLElement>('#cx-study-rate-warning');
@@ -97,29 +207,23 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   const answerSources = element<HTMLElement>('.study-answer-source');
   const answerSourceLabel = element<HTMLLabelElement>('[for="cx-study-answer-source"]');
   const answerSource = element<HTMLSelectElement>('#cx-study-answer-source');
-  const answerSourcesMessage = element<HTMLElement>('.study-answer-source p');
-  const answerSourcesActions = element<HTMLElement>('.study-answer-source .study-actions');
+  const answerSourcesMessage = element<HTMLElement>('.study-source-status');
   const bankSettings = element<HTMLButtonElement>('[data-study-answer-settings="question-bank"]');
   const answerRecheck = element<HTMLButtonElement>('[data-study-answer-recheck]');
   const notificationToggle = element<HTMLInputElement>('[data-study-notifications]');
   const notificationHelp = element<HTMLElement>('#cx-study-notification-help');
   const feedback = element<HTMLElement>('.study-preference-feedback');
-  const message = element<HTMLElement>('.study-message');
-  const chapter = element<HTMLElement>('.study-chapter');
-  const task = element<HTMLElement>('.study-task');
-  const count = element<HTMLElement>('.study-count');
-  const start = element<HTMLButtonElement>('[data-study-action="start"]');
-  const stop = element<HTMLButtonElement>('[data-study-action="stop"]');
   const skipped = element<HTMLDetailsElement>('.study-skipped');
   const skippedSummary = element<HTMLElement>('.study-skipped summary');
   const skippedList = element<HTMLUListElement>('.study-skipped ul');
-  moreContent.append(skipped);
+
   for (const value of STUDY_RATES) {
     const option = document.createElement('option');
     option.value = String(value);
     option.textContent = `${value} 倍`;
     rate.append(option);
   }
+
   let saving = false;
   let preferencesSaving = false;
   let pendingPreferences: StudyPreferences | undefined;
@@ -136,26 +240,36 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
   function render(): void {
     if (disposed) return;
     const enabled = Boolean(settings?.enabled && settings.features['chapter-study']);
-    const quiz = state.taskType === 'chapter-test' || (!state.taskType && Boolean(answerState?.papers?.some(value => value.scene === 'chapter-test')));
+    const quiz = Boolean(answerView) && (state.taskType === 'chapter-test'
+      || (!state.taskType && Boolean(answerState?.papers?.some(value => value.scene === 'chapter-test'))));
+
     if (quiz !== lastQuiz) {
-      playback.open = !quiz;
-      if (quiz) moreContent.prepend(playback);
-      else root.insertBefore(playback, studyProgress);
+      segmented.setVisible('quiz', quiz);
+      if (quiz) segmented.select('quiz');
+      else if (segmented.active() === 'quiz') segmented.select('study');
       lastQuiz = quiz;
     }
-    paper.hidden = !quiz || !answerView;
+
     root.dataset.task = quiz ? 'chapter-test' : state.taskType || 'waiting';
     answerView?.update(settings, saving);
-    tools.update(settings, saving);
-    phase.textContent = phaseLabels[state.phase];
-    phase.dataset.phase = state.phase;
+    pasteView.update(settings, saving);
+
     enable.checked = Boolean(settings?.features['chapter-study']);
     enable.disabled = !settings?.enabled || saving;
     const preferencesDisabled = !enabled || saving || preferencesSaving;
     const selectedPreferences = pendingPreferences || state.preferences;
+
     mode.value = state.preferences.startMode;
     mode.disabled = preferencesDisabled || state.running;
     mode.title = state.running ? '暂停后可更改学习起点。' : '';
+    advanceMode.value = selectedPreferences.advanceMode ?? 'auto-next';
+    advanceMode.disabled = preferencesDisabled;
+    enableMedia.checked = selectedPreferences.enableMedia !== false;
+    enableMedia.disabled = preferencesDisabled || state.running;
+    enableCourseware.checked = selectedPreferences.enableCourseware !== false;
+    enableCourseware.disabled = preferencesDisabled || state.running;
+    enableHyperlink.checked = selectedPreferences.enableHyperlink !== false;
+    enableHyperlink.disabled = preferencesDisabled || state.running;
     videoQuiz.value = selectedPreferences.videoQuiz;
     videoQuiz.disabled = preferencesDisabled;
     rate.value = String(selectedPreferences.playbackRate);
@@ -169,6 +283,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     muted.disabled = preferencesDisabled;
     autoResume.checked = selectedPreferences.autoResume;
     autoResume.disabled = preferencesDisabled;
+
     chapterAnswer.checked = selectedPreferences.chapterAnswer ?? true;
     chapterAnswer.disabled = preferencesDisabled || state.running;
     chapterAnswer.title = state.running ? '暂停后可更改章节测验联动。' : '';
@@ -178,10 +293,16 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     chapterAnswerReminder.hidden = !enabled || !chapterAnswer.checked || chapterAnswerFinish.value !== 'submit';
     skipUnknown.checked = selectedPreferences.chapterAnswerSkipUnknown !== false;
     skipUnknown.disabled = chapterAnswerFinish.disabled;
-    chapterAnswerReminder.textContent = skipUnknown.checked ? '全卷答齐后提交。有题跳过时暂存草稿，继续后续任务。' : '按当前来源尽力补答，全卷答齐后提交。';
+    chapterAnswerReminder.textContent = skipUnknown.checked
+      ? '全卷答齐后提交。有题跳过时暂存草稿，继续后续任务。'
+      : '按当前来源尽力补答，全卷答齐后提交。';
+
     const answerVideoQuiz = selectedPreferences.videoQuiz === 'answer';
-    answerSources.hidden = quiz || !enabled || (!chapterAnswer.checked && !answerVideoQuiz) || !answerState;
-    if (answerState && settings) {
+    const needsAnswerSource = enabled && (chapterAnswer.checked || answerVideoQuiz) && Boolean(answerState);
+    answerSources.hidden = !needsAnswerSource;
+    let sourcesReady = true;
+    let sourceWarningMessage = '';
+    if (answerState && settings && needsAnswerSource) {
       answerSourceLabel.hidden = !chapterAnswer.checked;
       bankSettings.hidden = !chapterAnswer.checked;
       answerSource.value = answerState.source ?? '';
@@ -191,9 +312,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       const videoSource = answerState.sources && planAnswerSource('ai', answerState.sources);
       const chapterReady = answerEnabled && Boolean(chapterSource.first);
       const videoReady = answerEnabled && Boolean(videoSource?.first);
-      const ready = (!chapterAnswer.checked || chapterReady) && (!answerVideoQuiz || videoReady);
-      if (ready && answerSources.parentElement !== moreContent) moreContent.append(answerSources);
-      else if (!ready && answerSources.parentElement !== root) root.insertBefore(answerSources, studyProgress);
+      sourcesReady = (!chapterAnswer.checked || chapterReady) && (!answerVideoQuiz || videoReady);
       const messages: string[] = [];
       if (!answerEnabled) messages.push('批量答题功能已关闭，请在功能设置中开启。');
       if (chapterAnswer.checked) {
@@ -204,34 +323,50 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
         if (answerEnabled && !videoReady) messages.push(videoSource?.message ?? answerState.sourcesError ?? '正在检查 AI 配置…');
         messages.push(videoReady ? '视频内题目将优先使用 AI 答题。' : '视频内题目将随机答题。');
       }
-      answerSourcesMessage.textContent = messages.join(' ');
-      answerSourcesMessage.dataset.kind = ready ? 'info' : 'warning';
-      answerSourcesActions.hidden = ready;
+      sourceWarningMessage = messages.join(' ');
+      answerSourcesMessage.textContent = sourceWarningMessage;
+      answerSourcesMessage.dataset.kind = sourcesReady ? 'success' : 'warning';
       answerRecheck.hidden = !answerState.sourcesError;
       answerRecheck.disabled = answerState.running;
     }
+
+    sourceBannerText.textContent = sourceWarningMessage;
+    sourceBanner.hidden = !needsAnswerSource || sourcesReady || segmented.active() === 'settings';
+
     notificationToggle.checked = notifications?.enabled ?? false;
     notificationToggle.disabled = !notifications || notificationSaving;
     feedback.textContent = preferencesSaving ? '正在保存学习设置…' : preferenceFeedback;
     feedback.hidden = !feedback.textContent;
-    message.textContent = localError || (!settings ? '正在读取工具箱设置…'
-      : !settings.enabled ? '工具箱已暂停。请先打开上方“启用工具箱”。'
-        : !enabled ? '章节学习已关闭。启用后会按已保存的设置自动学习。' : state.message);
+
+    const rawMessage = localError || (!settings || !settings.enabled ? ''
+      : !enabled ? '章节学习功能已关闭，开启后进入章节将自动学习。' : state.message);
+    message.textContent = rawMessage;
     message.dataset.kind = localError || state.phase === 'error' ? 'error'
       : state.phase === 'verification' || state.phase === 'manual-play' ? 'warning' : 'info';
-    message.hidden = quiz && !localError && enabled && state.phase === 'running' && Boolean(answerState?.running);
-    chapter.textContent = state.chapterTitle ? `当前章节 · ${state.chapterTitle}` : '等待识别当前章节';
-    chapter.hidden = quiz;
-    task.textContent = state.taskType ? `当前任务 · ${taskLabels[state.taskType]}` : '';
-    task.hidden = !task.textContent || quiz;
-    count.textContent = `已完成 ${state.completed} 项 · 已跳过 ${state.skipped.length} 项`;
-    count.hidden = quiz;
+    message.hidden = !rawMessage || (quiz && !localError && enabled && state.phase === 'running' && Boolean(answerState?.running));
+
+    chapter.textContent = state.chapterTitle || '等待识别当前章节';
+    const metaParts: string[] = [];
+    if (state.taskType) metaParts.push(taskLabels[state.taskType]);
+    metaParts.push(`完成 ${state.completed}`);
+    if (state.skipped.length) metaParts.push(`跳过 ${state.skipped.length}`);
+    meta.textContent = metaParts.join(' · ');
+
     const canContinue = state.phase === 'draft-review' || state.phase === 'paused';
-    start.hidden = state.running || Boolean(answerState?.running) || (quiz && manualAnswerOnly() && !canContinue);
+    const featureDisabledOnly = Boolean(settings?.enabled && !settings.features['chapter-study']);
+    enableFeatureButton.hidden = !featureDisabledOnly;
+    enableFeatureButton.disabled = saving;
+    start.hidden = featureDisabledOnly || state.running || Boolean(answerState?.running) || (quiz && manualAnswerOnly() && !canContinue);
     start.disabled = !enabled || saving || preferencesSaving || state.phase === 'unsupported';
     start.textContent = canContinue ? '继续学习' : state.phase === 'complete' ? '重新开始' : '开始学习';
     stop.hidden = state.phase !== 'draft-review' && !state.running && !answerState?.running;
     stop.disabled = false;
+
+    const quizCount = answerState?.rows.length ?? 0;
+    segmented.setCount('quiz', quizCount ? String(quizCount) : '');
+    segmented.setDot('settings', !sourcesReady ? 'warning' : '');
+    segmented.setDot('study', state.skipped.length ? 'warning' : '');
+
     skipped.hidden = state.skipped.length === 0;
     skippedSummary.textContent = `已跳过 ${state.skipped.length} 项 · 查看原因`;
     const skippedSignature = JSON.stringify(state.skipped);
@@ -243,6 +378,15 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
         return item;
       }));
     }
+
+    context.setShellStatus?.({
+      badge: phaseLabels[state.phase],
+      tone: phaseTone(state.phase, enabled),
+      detail: !enabled ? '自动学习已关闭'
+        : !sourcesReady ? '测验来源待配置'
+          : state.taskType ? taskLabels[state.taskType] : `${selectedPreferences.playbackRate} 倍速`,
+      running: state.running || Boolean(answerState?.running),
+    });
   }
 
   async function savePreferences(update: Partial<StudyPreferences>): Promise<void> {
@@ -265,13 +409,20 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     }
   }
 
-  enable.addEventListener('change', () => {
-    const enabled = enable.checked;
+  function setChapterStudyEnabled(nextEnabled: boolean): void {
     localError = '';
-    void context.saveSettings((current) => ({ ...current, features: { ...current.features, 'chapter-study': enabled } }))
+    void context.saveSettings((current) => ({ ...current, features: { ...current.features, 'chapter-study': nextEnabled } }))
       .catch(() => { localError = '章节学习开关保存失败，请重试。'; render(); });
-  }, { signal });
+  }
+
+  openSettingsTab.addEventListener('click', () => { segmented.select('settings', true); render(); }, { signal });
+  enableFeatureButton.addEventListener('click', () => setChapterStudyEnabled(true), { signal });
+  enable.addEventListener('change', () => setChapterStudyEnabled(enable.checked), { signal });
   mode.addEventListener('change', () => { void savePreferences({ startMode: mode.value === 'current-forward' ? 'current-forward' : 'first-unfinished' }); }, { signal });
+  advanceMode.addEventListener('change', () => { void savePreferences({ advanceMode: advanceMode.value === 'pause-after-chapter' ? 'pause-after-chapter' : 'auto-next' }); }, { signal });
+  enableMedia.addEventListener('change', () => { void savePreferences({ enableMedia: enableMedia.checked }); }, { signal });
+  enableCourseware.addEventListener('change', () => { void savePreferences({ enableCourseware: enableCourseware.checked }); }, { signal });
+  enableHyperlink.addEventListener('change', () => { void savePreferences({ enableHyperlink: enableHyperlink.checked }); }, { signal });
   videoQuiz.addEventListener('change', () => {
     const value = videoQuiz.value;
     if (value === 'answer' || value === 'ignore' || value === 'random') void savePreferences({ videoQuiz: value });
@@ -285,9 +436,9 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     const value = chapterAnswerFinish.value;
     void savePreferences({ chapterAnswerFinish: value === 'submit' || value === 'stay' ? value : 'save' });
   }, { signal });
-  for (const button of root.querySelectorAll<HTMLButtonElement>('[data-study-answer-settings]')) {
-    button.addEventListener('click', () => {
-      void context.openSettings(button.dataset.studyAnswerSettings as SettingsSection).catch(() => {
+  for (const btn of root.querySelectorAll<HTMLButtonElement>('[data-study-answer-settings]')) {
+    btn.addEventListener('click', () => {
+      void context.openSettings(btn.dataset.studyAnswerSettings as SettingsSection).catch(() => {
         if (!disposed) { localError = '无法打开设置，请从扩展菜单进入设置页。'; render(); }
       });
     }, { signal });
@@ -321,6 +472,7 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     }).catch(() => { if (!disposed) notificationHelp.textContent = '通知设置保存失败，请重试。'; })
       .finally(() => { notificationSaving = false; render(); });
   }, { signal });
+
   const unsubscribeNotifications = subscribeNotificationSettings(value => {
     notificationRevision++;
     notifications = value;
@@ -332,14 +484,17 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
     if (notificationRevision === initialNotificationRevision) notifications = value;
     render();
   }).catch(() => { if (!disposed) notificationHelp.textContent = '通知设置读取失败，请打开“通知设置”重试。'; });
+
   start.addEventListener('click', () => { localError = ''; study.start(); }, { signal });
   stop.addEventListener('click', () => { localError = ''; study.stop(); context.questionAnswer?.stop(); }, { signal });
+
   const unsubscribe = study.subscribe((value) => {
     const enteringQuiz = value.taskType === 'chapter-test' && (state.taskType !== 'chapter-test' || state.chapterTitle !== value.chapterTitle
       || (value.phase === 'draft-review' && state.phase !== 'draft-review'));
     state = value; render();
     if (enteringQuiz && root.isConnected && !root.closest('[hidden]')) answerView?.refresh?.();
   });
+
   let draftPreviewTimer: ReturnType<typeof setTimeout> | undefined;
   const unsubscribeAnswer = context.questionAnswer?.subscribe(value => {
     const invalidated = value.previewStale && (!answerState?.previewStale || value.message !== answerState.message);
@@ -351,11 +506,29 @@ export function createChapterStudyView(context: WorkspaceContext): WorkspaceView
       }, 150);
     }
   });
+
   render();
   return {
     element: root,
     update(value: Settings | undefined, pending: boolean) { settings = value; saving = pending; render(); },
     refresh() { state = study.getState(); answerView?.refresh?.(); render(); },
-    dispose() { disposed = true; clearTimeout(draftPreviewTimer); unsubscribe(); unsubscribeAnswer?.(); unsubscribeNotifications(); answerView?.dispose(); tools.dispose(); listeners.abort(); root.remove(); },
+    activateSection(section) {
+      if (section === 'study' || section === 'quiz' || section === 'settings') {
+        segmented.select(section);
+        render();
+      }
+    },
+    dispose() {
+      disposed = true;
+      clearTimeout(draftPreviewTimer);
+      unsubscribe();
+      unsubscribeAnswer?.();
+      unsubscribeNotifications();
+      segmented.dispose();
+      answerView?.dispose();
+      pasteView.dispose();
+      listeners.abort();
+      root.remove();
+    },
   };
 }

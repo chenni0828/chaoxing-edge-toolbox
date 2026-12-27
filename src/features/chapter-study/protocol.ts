@@ -47,7 +47,11 @@ export function isStudyPreferences(value: unknown): value is StudyPreferences {
     && (value.autoResume === undefined || typeof value.autoResume === 'boolean')
     && (value.chapterAnswer === undefined || typeof value.chapterAnswer === 'boolean')
     && (value.chapterAnswerSkipUnknown === undefined || typeof value.chapterAnswerSkipUnknown === 'boolean')
-    && (value.chapterAnswerFinish === undefined || value.chapterAnswerFinish === 'save' || value.chapterAnswerFinish === 'submit' || value.chapterAnswerFinish === 'stay');
+    && (value.chapterAnswerFinish === undefined || value.chapterAnswerFinish === 'save' || value.chapterAnswerFinish === 'submit' || value.chapterAnswerFinish === 'stay')
+    && (value.advanceMode === undefined || value.advanceMode === 'auto-next' || value.advanceMode === 'pause-after-chapter')
+    && (value.enableMedia === undefined || typeof value.enableMedia === 'boolean')
+    && (value.enableCourseware === undefined || typeof value.enableCourseware === 'boolean')
+    && (value.enableHyperlink === undefined || typeof value.enableHyperlink === 'boolean');
 }
 export function isStudyPageRequest(value: unknown): value is StudyPageRequest {
   if (!record(value)) return false;

@@ -2,8 +2,15 @@ import { observeChapterPage, readChapterPage, type ChapterPageSnapshot } from '.
 import { createVideoQuizSession, type ResolveVideoQuiz } from './video-quiz-answer';
 import {
   defaultStudyPreferences, normalizeStudyPreferences,
-  type ChapterTestOutcome, type StudyController, type StudyPreferences, type StudyRuntime, type StudySession, type StudyState, type StudyTarget, type StudyNotice,
+  type ChapterTestOutcome, type StudyController, type StudyPreferences, type StudyRuntime, type StudySession, type StudyState, type StudyTarget, type StudyTaskType, type StudyNotice,
 } from './types';
+
+function isTaskTypeEnabled(type: StudyTaskType, preferences: StudyPreferences): boolean {
+  if (type === 'video') return preferences.enableMedia !== false;
+  if (type === 'courseware' || type === 'audio-ppt' || type === 'book') return preferences.enableCourseware !== false;
+  if (type === 'hyperlink') return preferences.enableHyperlink !== false;
+  return true;
+}
 
 export interface ChapterTestHandlerContext {
   runId: string; signal: AbortSignal; preferences: StudyPreferences; startedByUser: boolean; discoveryDeadline: number;
@@ -379,6 +386,14 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
         markProcessed(target);
         continue;
       }
+      if (!isTaskTypeEnabled(target.type, preferences)) {
+        work.incomplete = true;
+        const label = `${title}：${target.title || '任务点'}（已在设置中关闭此类任务）`;
+        recordSkip(label);
+        emit({ message: `已跳过：${target.title || title}（已在设置中关闭此类任务）。`, taskType: target.type });
+        markProcessed(target);
+        continue;
+      }
       emit({ phase: 'running', running: true,
         message: `正在学习：${target.title || title}${playerWarning ? `；${playerWarning}` : ''}`, taskType: target.type });
       let progressSequence = 0;
@@ -549,6 +564,12 @@ export function createStudyController({ document: doc, isEnabled, runtime, chapt
         current.stage = 'loading';
         await runChapter(current);
         page = assertCurrent(current, false);
+        if (preferences.advanceMode === 'pause-after-chapter') {
+          if (session) { session.paused = true; session.expectedChapterId = undefined; await persist(); }
+          emit({ phase: 'paused', running: false, taskType: undefined,
+            message: '当前章节已处理完成；请手动切换章节或点击「继续学习」进入下一未完成章节。' });
+          return;
+        }
         selected = nextChapter(page, current.chapterId);
       }
       await finish(current);
